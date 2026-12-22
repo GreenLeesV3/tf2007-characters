@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = ["crates/tf-formats", "crates/tf-source", "crates/tf-core", "crates/tf-tool", "crates/tf-bevy", "crates/tf-capi", "crates/tf-testbed"]
+default-members = ["crates/tf-formats", "crates/tf-source", "crates/tf-core", "crates/tf-tool"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/GreenLeesV3/tf2007-characters"
+publish = false
+
+[workspace.dependencies]
+anyhow = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10.9"
+glam = { version = "=0.32.1", default-features = false, features = ["std"] }
+bevy = { version = "=0.19.1", default-features = true, features = ["dds"] }
+tf-formats = { path = "crates/tf-formats" }
+tf-source = { path = "crates/tf-source" }
+tf-core = { path = "crates/tf-core" }
+tf-bevy = { path = "crates/tf-bevy" }
+
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 3
+debug = false
+
+[profile.release]
+codegen-units = 4
