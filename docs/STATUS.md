@@ -36,7 +36,8 @@ the library does not.
 
 ## Known limits
 
-* No adapter for a real game exists yet. The example game in C is the only complete host.
+* One real game uses the library so far: [GTA V](https://github.com/GreenLeesV3/gta-transformers), with BumbleBee
+  only. The example game in C is the smallest complete host.
 * Drones have small problems in movement and behaviour.
 * A car takes a slightly different time to coast to a stop, and the camera starts at a slightly
   different distance.

@@ -1089,6 +1089,14 @@ fn place_body(c: &mut Car, m: &M4) {
 }
 
 impl Car {
+    /// The host's placement of a car that is already driving: matrix and velocity, nothing else reset.
+    pub fn carry(&mut self, m: &M4, velocity: V3) {
+        place_body(self, m);
+        self.body.velocity = velocity;
+        self.body.angular_velocity = [0.0; 3];
+        self.velocity = velocity;
+    }
+
     /// Wheel indices in the island constraint list order (see [`Car::parking_list`]).
     pub fn parking_order(&self) -> Vec<usize> {
         if self.parking_list.is_empty() { (0..self.wheels.len()).rev().collect() } else { self.parking_list.clone() }

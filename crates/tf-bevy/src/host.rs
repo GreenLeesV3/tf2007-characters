@@ -91,6 +91,59 @@ pub struct Hit {
     pub from: Vec3,
 }
 
+/// The player fired: a host can fly the shot through its own world.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fired {
+    pub slot: u8,
+    pub weapon: String,
+    pub muzzle: Vec3,
+    pub direction: Vec3,
+}
+
+/// One of the player's shots has gone off.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Blast {
+    pub slot: u8,
+    pub at: Vec3,
+    /// How far its force reaches, in the original's units.
+    pub radius: f32,
+}
+
+pub use tf_core::pickup::Kind;
+
+/// Something of the host's he can take into his hands: the host moves it with them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Offer {
+    pub id: u32,
+    pub kind: tf_core::pickup::Kind,
+    pub at: Vec3,
+    /// Half its greatest length: how far a pole reaches.
+    pub half: f32,
+}
+/// Its place in the list of props, which it is not in.
+pub const OFFER: usize = usize::MAX - 1;
+
+/// What a host game can ask for that the original does not do. All off: the original's behaviour.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Rules {
+    /// He changes form in a jump or a fall too, and is a car before the wheels touch down.
+    pub transform_in_air: bool,
+    /// For worlds the original never had: held between steep faces he stands, and a strafe jump on rough ground
+    /// neither rolls on the spot nor outlasts its landing. On in a [`crate::session::Session`].
+    pub unstick: bool,
+}
+
+/// Whom the host keeps the player's aim and fists on, by its own rules instead of the original's lock-on.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Focus {
+    /// The original's own lock-on is off.
+    pub on: bool,
+    /// The point he aims at and turns to while he keeps his aim on someone.
+    pub lock: Option<Vec3>,
+    /// The one his blows go for.
+    pub strike: Option<Vec3>,
+}
+
 /// The host's side of a tick.
 #[derive(Resource, Default)]
 pub struct Host {
@@ -99,6 +152,15 @@ pub struct Host {
     pub hits: Vec<Hit>,
     /// The host draws with its own camera: the stick and the free aim follow it.
     pub camera: Option<Transform>,
+    /// What the host's crosshair is on (its own ray, through its own world and creatures); None: the original's ray.
+    pub aim: Option<Vec3>,
+    /// Something of the host's stands at `aim`: a shot at it ends there.
+    pub aim_solid: bool,
+    pub focus: Focus,
+    /// Where shots of the player went off since the host last took them.
+    pub blasts: Vec<Blast>,
+    /// Shots the player fired since the host last took them.
+    pub shots: Vec<Fired>,
     histories: BTreeMap<u32, HitHistory>,
 }
 
@@ -190,6 +252,8 @@ pub(crate) fn nearest_target(host: &Host, from: Vec3) -> Option<Vec3> {
 /// tests the AI actors get (`actors::deliver`): one hit per attack serial, area blows by the closest point.
 pub fn deliver(mut host: ResMut<Host>, combat: Res<Combat>, mut control: ResMut<Control>) {
     let host = &mut *host;
+    host.shots.append(&mut control.host_fired);
+    host.blasts.append(&mut control.host_blasts);
     let live: Vec<u32> = host.targets.iter().map(|t| t.id).collect();
     host.histories.retain(|id, _| live.contains(id));
     for t in &host.targets {

@@ -14,7 +14,8 @@ if ($busy) {throw ('Another game/build process is active: '+(($busy.ProcessName 
 $dist=Join-Path $projectRoot 'dist'
 Push-Location $projectRoot
 try {
-    $profileArgs=if ($Release) {@('--release')} else {@()}
+    # Typed: an array of one that comes out of an if is a plain string, passed on letter by letter.
+    [string[]]$profileArgs=if ($Release) {'--release'} else {@()}
     & cargo build --offline --locked -p tf-capi @profileArgs
     if ($LASTEXITCODE -ne 0) {throw 'The library did not build.'}
     $built=Join-Path $projectRoot ('target\'+$(if ($Release) {'release'} else {'debug'}))

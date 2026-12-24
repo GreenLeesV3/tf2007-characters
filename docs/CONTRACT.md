@@ -86,6 +86,26 @@ obstacle. Keep the `id` stable: the lock and the once-per-swing rule follow it.
 or `IMPACT_PROJECTILE_MED`: use it to pick a reaction. The same names work in `tf_damage_player`;
 `IMPACT_MELEENORMAL_MAX` staggers. An unknown name answers `TF_NOT_FOUND`.
 
+## What the host decides
+
+A new session behaves like the original, seen from its own camera. A host with its own camera, creatures and
+objects takes over what it needs; each call holds until the next one.
+
+| Call | Effect |
+|---|---|
+| `tf_set_aim` | what the host's crosshair is on; with `solid` shots end there |
+| `tf_set_focus` | the host picks whom he keeps his aim on and whom his blows go for, instead of the lock-on |
+| `tf_take_shots`, `tf_take_blasts` | the player's shots (muzzle, direction, weapon) and where they went off |
+| `tf_set_offer` | something of the host's he takes at the next grab press: a block, a pole or something small |
+| `tf_load_held`, `tf_take_released`, `tf_lose_load` | where his hands hold it, when he lets go or throws, and "it is gone" |
+| `tf_carry_vehicle` | the ground car follows a car the host drives; its engine is then silent |
+| `tf_heal`, `tf_set_volume` | health back; how loud everything is (from any thread) |
+| `tf_set_rules` | what he does that the original does not, see below |
+
+`TF_RULE_UNSTICK` is on in a new session. The original's levels have no steep clefts; in other worlds he could hang
+between two faces, falling on the spot, or roll in place on rough ground. `TF_RULE_TRANSFORM_IN_AIR` is off: with
+it he changes form in a jump or a fall too, and is a car before the wheels touch down.
+
 ## Drawing
 
 `tf_draw_counts` captures the frame, `tf_draws` copies it. Every `TfDraw` is one mesh with one
@@ -136,6 +156,8 @@ vectors 9 to 17 with your scene's light if the characters should match it.
 
 ## Known limits
 
+* `tf_set_world` stops the caller for 1 to 3 ms per 1,000 triangles. Send a few thousand around the player.
+* Close the session with `tf_close` before the process ends; a debug build aborts otherwise.
 * The environment cube is looked up with z negated (see the shader).
 * Props cannot be removed one by one; `tf_close` removes them. They are drawn as plain boxes.
 * AI Transformers find no path around the host's buildings: they go straight for the player.

@@ -16,7 +16,7 @@ extern "C" {
 
 #define TF_MAGIC 0x31434654u
 #define TF_MAJOR 1u /* another major: do not use the library */
-#define TF_MINOR 0u /* a higher minor only adds calls */
+#define TF_MINOR 1u /* a higher minor only adds calls */
 
 enum {
     TF_OK = 0,
@@ -60,6 +60,11 @@ enum { TF_HIT_MELEE = 0, TF_HIT_AREA = 1, TF_HIT_SHOT = 2 };
 enum { TF_ROBOT = 0, TF_TRANSFORMING = 1, TF_CAR = 2, TF_HELICOPTER = 3, TF_JET = 4 };
 enum { TF_DEAD = 1, TF_HOLDING = 2, TF_AIMING = 4, TF_LOCKED = 8 };
 enum { TF_BLEND_OPAQUE, TF_BLEND_MASK, TF_BLEND_ALPHA, TF_BLEND_ADD, TF_BLEND_MULTIPLY, TF_BLEND_SUBTRACT };
+/* tf_set_rules: what he does that the original does not. */
+enum {
+    TF_RULE_TRANSFORM_IN_AIR = 1, /* changes form in a jump or a fall too */
+    TF_RULE_UNSTICK = 2           /* cannot hang between steep faces or roll on the spot on rough ground */
+};
 enum { TF_OPEN_AUDIO = 1, TF_OPEN_NO_INTERPOLATION = 2 };
 
 typedef struct {
@@ -94,6 +99,12 @@ typedef struct {
     float damage, point[3], from[3];
     char impact[48];
 } TfHit;
+
+typedef struct { uint32_t slot; float muzzle[3], direction[3]; char weapon[48]; } TfShot;
+typedef struct { uint32_t slot; float at[3], radius; } TfBlast;
+/* held: 0 nothing, 1 held, its place not known yet, 2 held at grip (column by column, seen from his feet and heading). */
+typedef struct { uint32_t id, held; float grip[16]; } TfLoad;
+typedef struct { uint32_t id, thrown; } TfReleased;
 
 typedef struct {
     uint32_t body, native_state, flags, weapon_slot;
@@ -138,6 +149,10 @@ TF_STATIC_ASSERT(sizeof(TfInput) == 20, "TfInput");
 TF_STATIC_ASSERT(sizeof(TfTriangle) == 40, "TfTriangle");
 TF_STATIC_ASSERT(sizeof(TfTarget) == 32, "TfTarget");
 TF_STATIC_ASSERT(sizeof(TfHit) == 84, "TfHit");
+TF_STATIC_ASSERT(sizeof(TfShot) == 76, "TfShot");
+TF_STATIC_ASSERT(sizeof(TfBlast) == 20, "TfBlast");
+TF_STATIC_ASSERT(sizeof(TfLoad) == 72, "TfLoad");
+TF_STATIC_ASSERT(sizeof(TfReleased) == 8, "TfReleased");
 TF_STATIC_ASSERT(sizeof(TfState) == 264, "TfState");
 TF_STATIC_ASSERT(sizeof(TfCamera) == 32, "TfCamera");
 TF_STATIC_ASSERT(sizeof(TfDraw) == 352, "TfDraw");
@@ -161,8 +176,20 @@ int32_t tf_set_world(const TfTriangle *triangles, uint32_t count);
 int32_t tf_set_input(const TfInput *input);
 int32_t tf_set_targets(const TfTarget *targets, uint32_t count);
 int32_t tf_set_camera(const TfCamera *camera); /* NULL: the original's camera */
+int32_t tf_set_rules(uint32_t rules);           /* TF_RULE_ bits; a new session has TF_RULE_UNSTICK */
+/* What the host's crosshair is on; NULL: the original's ray. solid: shots end there. */
+int32_t tf_set_aim(const float point[3], uint32_t solid);
+/* on: the host decides whom he keeps his aim on and whom his blows go for (NULL: nobody); 0: the original's lock-on. */
+int32_t tf_set_focus(uint32_t on, const float lock[3], const float strike[3]);
+/* What he takes at the next grab press. kind: 0 nothing, 1 a block, 2 a pole, 3 something small; half: half its greatest length. */
+int32_t tf_set_offer(uint32_t kind, uint32_t id, const float at[3], float half);
+int32_t tf_lose_load(void);                     /* what he held is gone */
+int32_t tf_set_volume(float volume);            /* 0 to 1, from any thread; at 0 nothing new begins */
+int32_t tf_heal(float amount);
 
 int32_t tf_teleport(float x, float y, float z, float heading);
+/* The ground car where the host drives it: the point under it, quaternion x y z w (identity = facing +Z), velocity. */
+int32_t tf_carry_vehicle(const float position[3], const float rotation[4], const float velocity[3]);
 int32_t tf_change_character(const char *character);
 int32_t tf_damage_player(const char *impact, float x, float y, float z); /* from a point */
 int32_t tf_spawn_ai(const char *character, float x, float y, float z);   /* -> index */
@@ -176,11 +203,17 @@ int32_t tf_state(TfState *out);
 int32_t tf_ai_state(uint32_t index, TfState *out);
 int32_t tf_camera(TfCamera *out);
 int32_t tf_take_hits(TfHit *out, uint32_t cap);  /* -> count */
+int32_t tf_take_shots(TfShot *out, uint32_t cap); /* the player's own shots -> count */
+int32_t tf_take_blasts(TfBlast *out, uint32_t cap); /* where they went off -> count */
+int32_t tf_load_held(TfLoad *out);
+int32_t tf_take_released(TfReleased *out, uint32_t cap); /* what he let go of -> count */
+int32_t tf_sounds(char *out, uint32_t cap);      /* what was heard, as JSON -> length */
 int32_t tf_bones(TfBone *out, uint32_t cap);     /* -> count; cap 0 only counts */
 
 /* Drawing: count, then copy the same frame. Matrices are column-major. */
 int32_t tf_draw_counts(uint32_t *draws, uint32_t *matrices);
 int32_t tf_draws(TfDraw *out, uint32_t cap, float (*matrices)[16], uint32_t matrix_cap); /* -> count */
+/* Mesh and texture ids can end with the model they belong to: read them in the frame their draw first appears. */
 int32_t tf_mesh_info(uint32_t mesh, TfMesh *out);
 int32_t tf_mesh(uint32_t mesh, TfVertex *out, uint32_t vertex_cap, uint32_t *indices, uint32_t index_cap);
 int32_t tf_texture_info(uint32_t texture, TfTexture *out);

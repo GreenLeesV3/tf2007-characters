@@ -286,6 +286,9 @@ struct LabHost<'a> {
     /// The host game's targets (host.rs), the player's shots only: body id, covering spheres, record.
     hosts: Vec<(u32, Vec<(Vec3, f32)>, Damageable)>,
     stats: &'a mut Stats,
+    /// Where the host's crosshair ends on something solid.
+    /// Where shots end, and how far beside it they may pass: the scatter of a weapon grows with the distance.
+    stop: Option<(Vec3, f32)>,
 }
 
 /// Lab id of the lab NPC body (a creature: damage goes through its damage handler).
@@ -347,6 +350,16 @@ pub fn ray_triangle(origin: Vec3, dir: Vec3, t: &[Vec3; 3]) -> Option<(f32, Vec3
 
 impl LabHost<'_> {
     fn level(&self, origin: Vec3, dir: Vec3, length: f32) -> Option<SegmentHit> {
+        // What the host's crosshair is on may be nothing this world knows of.
+        let mut length = length;
+        let mut stop = None;
+        if let Some((p, wide)) = self.stop {
+            let d = (p - origin).dot(dir);
+            if d > 0.0 && d <= length && (origin + dir * d).distance(p) < wide {
+                length = d;
+                stop = Some(SegmentHit { point: origin + dir * d, normal: -dir, distance: d, body: None });
+            }
+        }
         let end = origin + dir * length;
         self.world
             .query(origin.min(end) - Vec3::splat(0.01), origin.max(end) + Vec3::splat(0.01))
@@ -355,6 +368,7 @@ impl LabHost<'_> {
             .filter(|(d, _)| *d <= length)
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map(|(distance, normal)| SegmentHit { point: origin + dir * distance, normal, distance, body: None })
+            .or(stop)
     }
     fn spheres(&self) -> Vec<(u32, Vec3, f32)> {
         let mut out = Vec::new();
@@ -654,7 +668,8 @@ pub fn update(
             (centre, &mut *npc_target)
         });
         let hosts = host_targets.targets.iter().enumerate().filter(|_| !control.ai).map(|(i, t)| (super::host::TARGET_BASE + i as u32, t.spheres().collect(), npc_damageable(t.radius, false))).collect();
-        let mut host = LabHost { world, target, centre: combat.target.center, npc, hosts, stats };
+        let stop = host_targets.aim.filter(|_| host_targets.aim_solid && !control.ai).map(|p| (p, 1.0 + 0.2 * p.distance(control.position)));
+        let mut host = LabHost { world, target, centre: combat.target.center, npc, hosts, stats, stop };
         // TICK-3: the projectile manager's update 0x509670 sits at index 3 of the systems table [0x7403b0], before
         // the actor manager (index 8) whose tick fires new shots, so a shot spawned this tick first moves next
         // tick and the weapon timers see this tick's live count [Observed registration order]. Step the pool first.
@@ -720,6 +735,7 @@ pub fn update(
                         loud_plasma: false,
                     };
                     if pool.fire(defs, &weapons[slot], weapon_types[slot], request, rng, &mut host).is_some() {
+                        control.host_fired.push(super::host::Fired { slot: slot as u8, weapon: names[slot].clone().unwrap_or_default(), muzzle, direction });
                         // Tracer (COMB-9) [Observed]: when 0x4154c0 says this round is a tracer (ammo before the consume),
                         // VFX_TRACER_BULLET starts at the muzzle along the shot, unglued: a fixed 4.21-unit beam for 0.1 s.
                         if weapons[slot].is_tracer() {
@@ -808,6 +824,7 @@ pub fn update(
                     loud_plasma: false,
                 };
                 if pool.fire(defs, &weapon, weapon_types[slot], request, rng, &mut host).is_some() {
+                    control.host_fired.push(super::host::Fired { slot: slot as u8, weapon: names[slot].clone().unwrap_or_default(), muzzle, direction });
                     // Tracer (COMB-9): the only shipped TracerRate is PoliceCarGun (6, Barricade's car).
                     if weapons[slot].is_tracer() {
                         vfx_requests.push(VfxRequest {
@@ -944,6 +961,7 @@ pub fn update(
             };
             // Alternation (actor+0x4a4 inaccuracy taken as 0 [INFERRED]).
             *alternate = !*alternate;
+            control.host_fired.push(super::host::Fired { slot: slot as u8, weapon: names[slot].clone().unwrap_or_default(), muzzle, direction });
             host.stats.last_muzzle = Some(muzzle);
             let kind = control.special.as_ref().map_or("none", |s| s.name());
             *host.stats.special_shots.entry(kind.to_string()).or_default() += 1;
@@ -1072,6 +1090,15 @@ pub fn update(
         for (efx, centre) in host.stats.explosion_points.drain(..) {
             let Some(efx) = efx else { continue };
             let e = defs.explosion(efx);
+            if !control.ai {
+                let slot = weapons.iter().zip(weapon_types.iter()).position(|(w, t)| {
+                    let i = if w.projectile == tf_core::firing::PROJECTILE_NONE { *t } else { w.projectile };
+                    i < tf_core::firing::PROJECTILE_NONE && defs.projectile(i).explosion == efx
+                });
+                if let Some(slot) = slot {
+                    control.host_blasts.push(super::host::Blast { slot: slot as u8, at: centre, radius: e.radius });
+                }
+            }
             // Camera shake (0x50592d): CameraShakeTime > 0 -> (Time, Amp, Freq, 1.0) with the falloff.
             if e.camera_shake_time > 0.0 {
                 let r = tf_core::camera_shake::Request { kind: tf_core::camera_shake::Kind::World([e.camera_shake_time, e.camera_shake_amp, e.camera_shake_freq, 1.0]), at: centre, player: false, actor_scale: 1.0 };

@@ -172,6 +172,24 @@ pub struct SharedTextureCache {
     /// Built in the background at startup (a scan of every model in both archives, seconds):
     /// a first transform must not stall on it.
     task: Option<bevy::tasks::Task<Result<tf_source::textures::SharedTextures, String>>>,
+    /// The models last loaded, by path: a change of form swaps two models back and forth and must not read them again.
+    kept: std::collections::HashMap<String, Kept>,
+    loads: u64,
+}
+/// Room for four families of robot, transformer and vehicle. What is drawn holds its own handles, so a model that
+/// leaves the cache stays on screen.
+const KEPT_MODELS: usize = 12;
+/// What never changes about a loaded model. Its handles are not listed in `Preview`, which removes what it lists.
+#[derive(Default)]
+struct Kept {
+    /// When it was last asked for.
+    used: u64,
+    model: Option<std::sync::Arc<tf_formats::nu20::Model>>,
+    /// Texture by texture: its picture, its cube, its bytes.
+    textures: Vec<(Option<Handle<Image>>, Option<Handle<Image>>, Option<std::sync::Arc<Vec<u8>>>)>,
+    linear: std::collections::BTreeMap<usize, Handle<Image>>,
+    variants: std::collections::BTreeMap<(usize, u8, u8), Handle<Image>>,
+    meshes: std::collections::BTreeMap<usize, Handle<Mesh>>,
 }
 
 impl SharedTextureCache {
@@ -393,8 +411,16 @@ pub fn spawn_model(
     attach_to: Option<Entity>,
 ) -> Result<(), String> {
         let path = model_path(c)?;
-        let bytes = source.0.read(&path).map_err(|e| format!("{e:#}"))?;
-        let model = tf_formats::nu20::parse(&bytes)?;
+        // Taken out while in use; a model that fails to load is not put back.
+        let mut kept = shared.kept.remove(&path).unwrap_or_default();
+        let model = match kept.model.take() {
+            Some(model) => model,
+            None => {
+                let bytes = source.0.read(&path).map_err(|e| format!("{e:#}"))?;
+                std::sync::Arc::new(tf_formats::nu20::parse(&bytes)?)
+            }
+        };
+        kept.model = Some(model.clone());
         preview.path = path;
         preview.bones = model.bones.len();
         preview.bind_affines = model
@@ -567,9 +593,18 @@ pub fn spawn_model(
         );
         preview.inverse_handles.push(inverse.clone());
         let mut textures = Vec::new();
-        let mut texture_bytes: Vec<Option<Vec<u8>>> = Vec::new();
+        let mut texture_bytes: Vec<Option<std::sync::Arc<Vec<u8>>>> = Vec::new();
         let mut cubes = std::collections::BTreeMap::new();
         for (texture_index, texture) in model.textures.iter().enumerate() {
+            if let Some((picture, cube, bytes)) = kept.textures.get(texture_index) {
+                preview.textures += usize::from(picture.is_some());
+                if let Some(cube) = cube {
+                    cubes.insert(texture_index, cube.clone());
+                }
+                textures.push(picture.clone());
+                texture_bytes.push(bytes.clone());
+                continue;
+            }
             let referenced = model.materials.iter().any(|m| {
                 let s = &m.shading;
                 [m.base_texture, s.layer1_texture, s.specular_texture, s.normal_texture, s.cube_texture]
@@ -612,7 +647,6 @@ pub fn spawn_model(
                     )
                     .map_err(|e| format!("Cube DDS image: {e}"))?;
                     let handle = images.add(image);
-                    preview.image_handles.push(handle.clone());
                     cubes.insert(texture_index, handle);
                     None
                 } else {
@@ -630,19 +664,20 @@ pub fn spawn_model(
                     )
                     .map_err(|e| format!("DDS image: {e}"))?;
                     let handle = images.add(image);
-                    preview.image_handles.push(handle.clone());
                     preview.textures += 1;
                     Some(handle)
                 }
             } else {
                 None
             };
+            let bytes = texture.dds.clone().or(resolved).map(std::sync::Arc::new);
+            kept.textures.push((handle.clone(), cubes.get(&texture_index).cloned(), bytes.clone()));
             textures.push(handle);
-            texture_bytes.push(texture.dds.clone().or(resolved));
+            texture_bytes.push(bytes);
         }
         // Normal and reflectivity maps hold data, not colour: decode those slots linearly.
-        let mut linear = std::collections::BTreeMap::new();
-        let mut linear_texture = |index: usize, images: &mut Assets<Image>, preview: &mut Preview| -> Result<Option<Handle<Image>>, String> {
+        let linear = &mut kept.linear;
+        let mut linear_texture = |index: usize, images: &mut Assets<Image>| -> Result<Option<Handle<Image>>, String> {
             if let Some(handle) = linear.get(&index) {
                 return Ok(Some(Handle::clone(handle)));
             }
@@ -663,13 +698,12 @@ pub fn spawn_model(
             )
             .map_err(|e| format!("Linear DDS image: {e}"))?;
             let handle = images.add(image);
-            preview.image_handles.push(handle.clone());
             linear.insert(index, handle.clone());
             Ok(Some(handle))
         };
         let mut material_handles = Vec::new();
         let mut native_fallback = None;
-        let mut sampler_variants = std::collections::BTreeMap::new();
+        let sampler_variants = &mut kept.variants;
         for (material_index, material) in model.materials.iter().enumerate() {
             let mut image = material
                 .base_texture
@@ -699,7 +733,6 @@ pub fn spawn_model(
                             ..ImageSamplerDescriptor::linear()
                         });
                         let handle = images.add(variant);
-                        preview.image_handles.push(handle.clone());
                         sampler_variants.insert(modes, handle.clone());
                         image = Some(handle);
                     }
@@ -777,11 +810,11 @@ pub fn spawn_model(
             let shading = &material.shading;
             let layer1 = shading.layer1_texture.and_then(|i| textures.get(i).cloned().flatten());
             let specular = match shading.specular_texture {
-                Some(i) => linear_texture(i, images, preview)?,
+                Some(i) => linear_texture(i, images)?,
                 None => None,
             };
             let normal = match shading.normal_texture {
-                Some(i) => linear_texture(i, images, preview)?,
+                Some(i) => linear_texture(i, images)?,
                 None => None,
             };
             let env = shading.cube_texture.and_then(|i| cubes.get(&i).cloned());
@@ -837,82 +870,87 @@ pub fn spawn_model(
             if overwritten.contains(&mesh_index) {
                 continue;
             }
-            // Full affine bone/world matrices are published after Bevy propagation.
-            let baked_matrix = None::<Mat4>;
-            if baked_matrix.is_some_and(|m| !m.is_finite() || m.determinant() == 0.0) {
-                return Err("Cannot bake a singular rigid bind matrix".into());
-            }
-            let mut indices = source_mesh.indices.clone();
-            for tri in indices.chunks_exact_mut(3) {
-                tri.swap(1, 2);
-            }
-            let mut mesh = Mesh::new(
-                PrimitiveTopology::TriangleList,
-                RenderAssetUsages::RENDER_WORLD,
-            )
-            .with_inserted_attribute(
-                Mesh::ATTRIBUTE_POSITION,
-                source_mesh
-                    .positions
-                    .iter()
-                    .copied()
-                    .map(|p| {
-                        point(
-                            baked_matrix
-                                .map_or(p, |m| m.transform_point3(Vec3::from_array(p)).to_array()),
-                        )
-                    })
-                    .collect::<Vec<_>>(),
-            )
-            .with_inserted_attribute(
-                Mesh::ATTRIBUTE_NORMAL,
-                source_mesh
-                    .normals
-                    .iter()
-                    .copied()
-                    .map(|n| {
-                        point(baked_matrix.map_or(n, |m| {
-                            m.inverse()
-                                .transpose()
-                                .transform_vector3(Vec3::from_array(n))
-                                .normalize_or_zero()
-                                .to_array()
-                        }))
-                    })
-                    .collect::<Vec<_>>(),
-            )
-            .with_inserted_indices(Indices::U32(indices));
-            if !source_mesh.uvs.is_empty() {
-                mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, source_mesh.uvs.clone());
-            }
-            // Native tangent T0 = -(packed); the shader applies bitangentFlip per material.
-            if source_mesh.tangents.len() == source_mesh.positions.len() {
-                mesh.insert_attribute(
-                    Mesh::ATTRIBUTE_TANGENT,
+            let skinned = source_mesh.rigid_bone.is_none() && !source_mesh.joints.is_empty();
+            let handle = if let Some(handle) = kept.meshes.get(&mesh_index) {
+                handle.clone()
+            } else {
+                // Full affine bone/world matrices are published after Bevy propagation.
+                let baked_matrix = None::<Mat4>;
+                if baked_matrix.is_some_and(|m| !m.is_finite() || m.determinant() == 0.0) {
+                    return Err("Cannot bake a singular rigid bind matrix".into());
+                }
+                let mut indices = source_mesh.indices.clone();
+                for tri in indices.chunks_exact_mut(3) {
+                    tri.swap(1, 2);
+                }
+                let mut mesh = Mesh::new(
+                    PrimitiveTopology::TriangleList,
+                    RenderAssetUsages::RENDER_WORLD,
+                )
+                .with_inserted_attribute(
+                    Mesh::ATTRIBUTE_POSITION,
                     source_mesh
-                        .tangents
+                        .positions
                         .iter()
-                        .map(|t| {
-                            let v = point([-t[0], -t[1], -t[2]]);
-                            [v[0], v[1], v[2], 1.0]
+                        .copied()
+                        .map(|p| {
+                            point(
+                                baked_matrix
+                                    .map_or(p, |m| m.transform_point3(Vec3::from_array(p)).to_array()),
+                            )
                         })
                         .collect::<Vec<_>>(),
-                );
-            }
-            // Native vertex colour multiplies without the console x2 (COLOR_FACTOR 1.0).
-            if source_mesh.colors.len() == source_mesh.positions.len() {
-                mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, source_mesh.colors.clone());
-            }
-            let skinned = source_mesh.rigid_bone.is_none() && !source_mesh.joints.is_empty();
-            if skinned {
-                mesh.insert_attribute(
-                    Mesh::ATTRIBUTE_JOINT_INDEX,
-                    VertexAttributeValues::Uint16x4(source_mesh.joints.clone()),
-                );
-                mesh.insert_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, source_mesh.weights.clone());
-            }
-            let handle = meshes.add(mesh);
-            preview.mesh_handles.push(handle.clone());
+                )
+                .with_inserted_attribute(
+                    Mesh::ATTRIBUTE_NORMAL,
+                    source_mesh
+                        .normals
+                        .iter()
+                        .copied()
+                        .map(|n| {
+                            point(baked_matrix.map_or(n, |m| {
+                                m.inverse()
+                                    .transpose()
+                                    .transform_vector3(Vec3::from_array(n))
+                                    .normalize_or_zero()
+                                    .to_array()
+                            }))
+                        })
+                        .collect::<Vec<_>>(),
+                )
+                .with_inserted_indices(Indices::U32(indices));
+                if !source_mesh.uvs.is_empty() {
+                    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, source_mesh.uvs.clone());
+                }
+                // Native tangent T0 = -(packed); the shader applies bitangentFlip per material.
+                if source_mesh.tangents.len() == source_mesh.positions.len() {
+                    mesh.insert_attribute(
+                        Mesh::ATTRIBUTE_TANGENT,
+                        source_mesh
+                            .tangents
+                            .iter()
+                            .map(|t| {
+                                let v = point([-t[0], -t[1], -t[2]]);
+                                [v[0], v[1], v[2], 1.0]
+                            })
+                            .collect::<Vec<_>>(),
+                    );
+                }
+                // Native vertex colour multiplies without the console x2 (COLOR_FACTOR 1.0).
+                if source_mesh.colors.len() == source_mesh.positions.len() {
+                    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, source_mesh.colors.clone());
+                }
+                if skinned {
+                    mesh.insert_attribute(
+                        Mesh::ATTRIBUTE_JOINT_INDEX,
+                        VertexAttributeValues::Uint16x4(source_mesh.joints.clone()),
+                    );
+                    mesh.insert_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, source_mesh.weights.clone());
+                }
+                let handle = meshes.add(mesh);
+                kept.meshes.insert(mesh_index, handle.clone());
+                handle
+            };
             let material = source_mesh
                 .material_index
                 .and_then(|i| material_handles.get(i).cloned())
@@ -937,6 +975,14 @@ pub fn spawn_model(
             preview.meshes += 1;
             preview.triangles += source_mesh.indices.len() / 3;
         }
+        shared.loads += 1;
+        kept.used = shared.loads;
+        if shared.kept.len() >= KEPT_MODELS {
+            if let Some(oldest) = shared.kept.iter().min_by_key(|(_, k)| k.used).map(|(path, _)| path.clone()) {
+                shared.kept.remove(&oldest);
+            }
+        }
+        shared.kept.insert(preview.path.clone(), kept);
         if preview.meshes == 0 {
             return Err("Model contained no drawable mesh".into());
         }

@@ -20,6 +20,16 @@ use std::sync::Arc;
 /// LISTENEROFFSET default ([0x6bed30]).
 pub const LISTENER_OFFSET: f32 = 5.0;
 
+/// The host's volume, 0 to 1, for everything that sounds. While it is 0 nothing new begins that would be heard later.
+static MASTER: AtomicU32 = AtomicU32::new(0x3f80_0000);
+
+pub fn set_volume(volume: f32) {
+    MASTER.store(volume.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+}
+pub fn volume() -> f32 {
+    f32::from_bits(MASTER.load(Ordering::Relaxed))
+}
+
 /// Per-voice stereo gains (left, right), shared with the playing decoder.
 #[derive(Debug, Default)]
 pub struct PanGains {
@@ -58,6 +68,8 @@ pub struct PcmDecoder {
     channels: ChannelCount,
     rate: SampleRate,
     pan: Option<Arc<PanGains>>,
+    /// The host's volume as heard: it follows the wanted one within a few milliseconds, so that nothing clicks.
+    master: f32,
 }
 
 /// Output tap (AUD-5): samples the audio device's mixer pulled from every voice (muted sinks are still pulled, at
@@ -75,7 +87,8 @@ pub fn output_tap() -> (u64, f32) {
 impl Iterator for PcmDecoder {
     type Item = bevy::audio::Sample;
     fn next(&mut self) -> Option<Self::Item> {
-        let v = self.next_sample();
+        self.master += (volume() - self.master) * 0.002;
+        let v = self.next_sample().map(|x| x * self.master);
         if let Some(x) = v {
             use std::sync::atomic::Ordering::Relaxed;
             OUTPUT_PULLED.fetch_add(1, Relaxed);
@@ -145,6 +158,7 @@ impl Decodable for Pcm {
             channels: ChannelCount::new(out).unwrap(),
             rate: SampleRate::new(self.rate.max(1)).unwrap(),
             pan: self.pan.clone(),
+            master: volume(),
         }
     }
 }
@@ -501,7 +515,15 @@ pub fn update(
             requests.extend(part.preview.sound_events.iter().map(|n| (n.clone(), control.position, 1.0)));
         }
     }
-    let loop_requests = std::mem::take(&mut control.loops_wanted);
+    let mut loop_requests = std::mem::take(&mut control.loops_wanted);
+    if control.host_drives && control.car.is_some() {
+        loop_requests.retain(|r| r.emitter != "vehicle");
+    }
+    let silent = volume() <= 0.0;
+    if silent {
+        requests.clear();
+        loop_requests.clear();
+    }
     let now = time.elapsed_secs();
     let dt = time.delta_secs();
     let quirk = std::env::var("TF_AUDIO_RATE_QUIRK").map_or(true, |v| v != "0");

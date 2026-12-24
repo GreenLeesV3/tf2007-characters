@@ -13,7 +13,7 @@ use tf_bevy::{Game, Library};
 
 pub const TF_MAGIC: u32 = 0x3143_4654; // "TFC1"
 pub const TF_MAJOR: u32 = 1;
-pub const TF_MINOR: u32 = 0;
+pub const TF_MINOR: u32 = 1;
 
 pub const TF_OK: i32 = 0;
 /// A null pointer, a wrong block size, a bad number or an unknown name.
@@ -529,6 +529,21 @@ pub extern "C" fn tf_teleport(x: f32, y: f32, z: f32, heading: f32) -> i32 {
     })
 }
 
+/// The ground car at a place, turn and speed of the host's (position: the ground under it).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tf_carry_vehicle(position: *const f32, rotation: *const f32, velocity: *const f32) -> i32 {
+    with(|s| {
+        let (p, r, v) = unsafe { (list(position, 3)?, list(rotation, 4)?, list(velocity, 3)?) };
+        finite(p)?;
+        finite(r)?;
+        finite(v)?;
+        let r = Quat::from_slice(r);
+        if r.length_squared() < 1e-6 { return fail(TF_BAD_ARGUMENT, "the rotation is zero") }
+        let done = s.app().world_mut().resource_mut::<tf_bevy::actor::Control>().carry_vehicle(Vec3::from_slice(p), r.normalize(), Vec3::from_slice(v));
+        if done { Ok(TF_OK) } else { fail(TF_BAD_ARGUMENT, "he is not in a ground vehicle's form") }
+    })
+}
+
 /// Another character in the same place with full health.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tf_change_character(character: *const u8) -> i32 {
@@ -550,6 +565,191 @@ pub unsafe extern "C" fn tf_damage_player(impact: *const u8, x: f32, y: f32, z: 
         let Some(n) = (unsafe { text(impact) })? else { return fail(TF_BAD_ARGUMENT, "no impact name") };
         s.damage_player(&n, Vec3::new(x, y, z)).map_err(|e| Fail(TF_NOT_FOUND, e.to_string()))?;
         Ok(TF_OK)
+    })
+}
+
+/// A point of the host's, or none for null.
+unsafe fn maybe(point: *const f32) -> Result<Option<Vec3>, Fail> {
+    if point.is_null() {
+        return Ok(None);
+    }
+    let p = unsafe { point.cast::<[f32; 3]>().read_unaligned() };
+    finite(&p)?;
+    Ok(Some(Vec3::from_array(p)))
+}
+
+const TF_RULE_TRANSFORM_IN_AIR: u32 = 1;
+const TF_RULE_UNSTICK: u32 = 2;
+
+/// What he does that the original does not: the sum of the `TF_RULE_` bits. A new session has `TF_RULE_UNSTICK`.
+#[unsafe(no_mangle)]
+pub extern "C" fn tf_set_rules(rules: u32) -> i32 {
+    with(|s| {
+        if rules & !(TF_RULE_TRANSFORM_IN_AIR | TF_RULE_UNSTICK) != 0 {
+            return fail(TF_BAD_ARGUMENT, "an unknown rule");
+        }
+        s.set_rules(tf_bevy::host::Rules { transform_in_air: rules & TF_RULE_TRANSFORM_IN_AIR != 0, unstick: rules & TF_RULE_UNSTICK != 0 });
+        Ok(TF_OK)
+    })
+}
+
+/// What the host's crosshair is on, until the next call; null: the original's own ray. `solid`: shots end there.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tf_set_aim(point: *const f32, solid: u32) -> i32 {
+    with(|s| {
+        s.set_aim(unsafe { maybe(point)? }, solid != 0);
+        Ok(TF_OK)
+    })
+}
+
+/// The host decides whom he keeps his aim on (`lock`) and whom his blows go for (`strike`), until the next call;
+/// null: nobody. `on` 0: the original's own lock-on.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tf_set_focus(on: u32, lock: *const f32, strike: *const f32) -> i32 {
+    with(|s| {
+        let (lock, strike) = unsafe { (maybe(lock)?, maybe(strike)?) };
+        s.set_focus(tf_bevy::host::Focus { on: on != 0, lock, strike });
+        Ok(TF_OK)
+    })
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TfBlast {
+    pub slot: u32,
+    pub at: [f32; 3],
+    pub radius: f32,
+}
+
+/// Where the player's shots went off since the last call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tf_take_blasts(out: *mut TfBlast, cap: u32) -> i32 {
+    with(|s| {
+        let blocks: Vec<TfBlast> = s.take_blasts().iter().take(cap as usize).map(|b| TfBlast { slot: u32::from(b.slot), at: b.at.to_array(), radius: b.radius }).collect();
+        unsafe { put_all(out, cap, &blocks) }
+    })
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TfLoad {
+    /// What he has in his hands; meaningless while `held` is 0.
+    pub id: u32,
+    /// 0 nothing, 1 held, but his hands' place is not known yet, 2 held at `grip`.
+    pub held: u32,
+    /// Seen from his feet and heading, column by column.
+    pub grip: [f32; 16],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TfReleased {
+    pub id: u32,
+    pub thrown: u32,
+}
+
+/// What he takes at the next grab press, until the next call. `kind`: 0 nothing, 1 a block, 2 a pole, 3 something small.
+/// `half`: half its greatest length.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tf_set_offer(kind: u32, id: u32, at: *const f32, half: f32) -> i32 {
+    with(|s| {
+        use tf_bevy::host::Kind;
+        let kind = match kind {
+            0 => None,
+            1 => Some(Kind::Block),
+            2 => Some(Kind::Pole),
+            3 => Some(Kind::Small),
+            _ => return fail(TF_BAD_ARGUMENT, "no such kind of thing to pick up"),
+        };
+        finite(&[half])?;
+        let at = unsafe { maybe(at)? };
+        s.set_offer(kind.zip(at).map(|(kind, at)| tf_bevy::host::Offer { id, kind, at, half }));
+        Ok(TF_OK)
+    })
+}
+
+/// What he has in his hands.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tf_load_held(out: *mut TfLoad) -> i32 {
+    with(|s| {
+        let l = s.load();
+        let grip = l.and_then(|l| l.1);
+        unsafe { put(out, TfLoad { id: l.map_or(0, |l| l.0), held: l.map_or(0, |_| 1 + u32::from(grip.is_some())), grip: grip.unwrap_or_default().to_cols_array() })? };
+        Ok(TF_OK)
+    })
+}
+
+/// What he let go of since the last call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tf_take_released(out: *mut TfReleased, cap: u32) -> i32 {
+    with(|s| {
+        let blocks: Vec<TfReleased> = s.take_released().iter().take(cap as usize).map(|r| TfReleased { id: r.0, thrown: u32::from(r.1) }).collect();
+        unsafe { put_all(out, cap, &blocks) }
+    })
+}
+
+/// What he held is no longer there.
+#[unsafe(no_mangle)]
+pub extern "C" fn tf_lose_load() -> i32 {
+    with(|s| {
+        s.lose_load();
+        Ok(TF_OK)
+    })
+}
+
+/// How loud everything is, 0 to 1. At 0 nothing new begins. May be called from any thread, with or without a session.
+#[unsafe(no_mangle)]
+pub extern "C" fn tf_set_volume(volume: f32) -> i32 {
+    if !volume.is_finite() {
+        return TF_BAD_ARGUMENT;
+    }
+    tf_bevy::audio::set_volume(volume);
+    TF_OK
+}
+
+/// What was asked to be heard so far, as JSON with its NUL; answers its length, copies what fits.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tf_sounds(out: *mut u8, cap: u32) -> i32 {
+    with(|s| {
+        let mut text = s.sounds().to_string().into_bytes();
+        text.push(0);
+        if !out.is_null() && text.len() <= cap as usize {
+            unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), out, text.len()) };
+        }
+        Ok(text.len() as i32)
+    })
+}
+
+/// Gives the player health back, up to the full.
+#[unsafe(no_mangle)]
+pub extern "C" fn tf_heal(amount: f32) -> i32 {
+    with(|s| {
+        finite(&[amount])?;
+        s.heal(amount);
+        Ok(TF_OK)
+    })
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TfShot {
+    pub slot: u32,
+    pub muzzle: [f32; 3],
+    pub direction: [f32; 3],
+    pub weapon: [u8; 48],
+}
+
+/// The player's own shots since the last call. More than `cap`: the oldest ones, the rest is dropped.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tf_take_shots(out: *mut TfShot, cap: u32) -> i32 {
+    with(|s| {
+        let blocks: Vec<TfShot> = s
+            .take_shots()
+            .iter()
+            .take(cap as usize)
+            .map(|h| TfShot { slot: u32::from(h.slot), muzzle: h.muzzle.to_array(), direction: h.direction.to_array(), weapon: name(&h.weapon) })
+            .collect();
+        unsafe { put_all(out, cap, &blocks) }
     })
 }
 

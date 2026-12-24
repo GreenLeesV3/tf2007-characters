@@ -1373,6 +1373,9 @@ pub fn update(time: Res<Time>, lib: Res<Library>, preview: Res<Preview>, mut con
     // Release 0x44d2b0(0) from the recoil / death init: no velocity is written (the carry attach
     // zeroed it every frame), the prop is not thrown; the recoil path zeroes its health first.
     if let Some(zero_health) = control.release_request.take() {
+        if let Some(o) = control.host_load.take() {
+            control.host_released.push((o.id, false));
+        }
         if let Some((index, _, _)) = control.prop_link.take() {
             if let Some(p) = props.props.get_mut(index) {
                 p.held = false;
@@ -1442,6 +1445,11 @@ pub fn update(time: Res<Time>, lib: Res<Library>, preview: Res<Preview>, mut con
     control.carry_parameter = parameter;
     control.carry_marker = parameter == Some(2);
     control.carry_pose = carry;
+    if control.host_load.is_none() {
+        control.host_grip = None;
+    } else if let Some(m) = carry {
+        control.host_grip = Some(Mat4::from_rotation_translation(rotation, control.position).inverse() * m);
+    }
     // Attach 0x408040 / ease 0x407f20: the held prop follows the CARRYPOS pose x carry offset.
     if let Some((index, blend, offset)) = control.prop_link {
         if let (Some(m), Some(p)) = (carry, props.props.get_mut(index)) {
@@ -1592,10 +1600,16 @@ fn interact(control: &mut Control, props: &mut Props, _preview: &Preview, _dt: f
     let scale = control.actor_scale.max(1e-6);
     control.pickup_candidate = if control.holding || !control.enabled {
         None
+    } else if let Some(o) = control.host_offer.filter(|o| control.pickup_abilities.contains(&o.kind)) {
+        Some((super::host::OFFER, o.kind))
     } else {
         props.target(control.position, facing, scale, &control.pickup_abilities).map(|i| (i, props.props[i].ty.kind))
     };
     // Creature links go through `creature_link` (npc.rs / actors.rs).
+    if control.link_request == Some(super::host::OFFER) {
+        control.link_request = None;
+        control.host_load = control.host_offer.take();
+    }
     if let Some(index) = control.link_request.take() {
         if let Some(p) = props.props.get_mut(index) {
             p.held = true;
@@ -1603,6 +1617,21 @@ fn interact(control: &mut Control, props: &mut Props, _preview: &Preview, _dt: f
             p.thrown = false;
             control.prop_link = Some((index, 1.0, carry_offset(&p.ty)));
         }
+    }
+    if let Some(o) = control.host_load {
+        let thrown = std::mem::take(&mut control.throw_release_due);
+        if std::mem::take(&mut control.drop_release_due) || thrown {
+            if thrown {
+                control.class_sound_at(tf_core::audio::class::BLOCK_THROW, o.at);
+                control.pickup_stats.throws += 1;
+            } else {
+                control.pickup_stats.drops += 1;
+            }
+            control.host_released.push((o.id, thrown));
+            control.host_load = None;
+            control.holding = false;
+        }
+        return;
     }
     let Some((index, _, _)) = control.prop_link else { return };
     // Releases come from the tick-head tests (actor.rs run_pickup, 0x46cf87 / 0x46d075).

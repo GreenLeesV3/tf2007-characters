@@ -173,7 +173,10 @@ pub fn update(
         let held = pad.as_deref().map_or(0, |p| p.held);
         let press = pad.as_deref().map_or(0, |p| p.press);
         use super::pad::bit;
-        if !vehicle && (held & bit::L1 != 0 || mouse.pressed(MouseButton::Middle)) {
+        let focus = host_game.focus;
+        if focus.on && !vehicle {
+            lock.t.latch = false;
+        } else if !vehicle && (held & bit::L1 != 0 || mouse.pressed(MouseButton::Middle)) {
             lock.t.latch(0.07);
         } else if vehicle && !air && held & (bit::R2 | bit::R1) != 0 {
             lock.t.latch(0.065);
@@ -256,11 +259,14 @@ pub fn update(
         // [Observed 0x4afe20..0x4afe61]: the vehicle rig (arg14 = 1, ground and air) never runs it, so in vehicle form
         // A+0x548 keeps its last robot-form record and the reticle follows the weapon slot alone [Observed live,
         // batch 14: A+0x548 unchanged for 32 s in the car while W+0x40 locked a drone and drove the reticle].
-        let locked = !vehicle && lock.t.update(&host, &args);
+        let locked = !vehicle && !focus.on && lock.t.update(&host, &args);
         if locked {
             lock.force_drop = false;
         }
         // Weapon aim 0x422780: the lock target, else the reticle ray hit.
+        if host_game.aim.is_some() && !vehicle {
+            lock.aim_hit = host_game.aim;
+        }
         let ray_hit = lock.aim_hit.unwrap_or(player + Vec3::Y * 2.0);
         control.aim_point = Some(lock.t.aim_point(&host, ray_hit));
         control.lock_target = lock.t.lock.filter(|r| r.locked).and_then(|r| host.entity_position(r.entity));
@@ -268,6 +274,13 @@ pub fn update(
         control.lock_record = lock.t.lock.and_then(|r| host.entity_position(r.entity).map(|p| (r.entity, p)));
         // Melee homing lock path: the latched lock target's position.
         control.melee_lock = lock.t.lock.filter(|_| lock.t.latch && !vehicle).and_then(|r| host.entity_position(r.entity));
+        if focus.on && !vehicle {
+            control.aim_point = Some(focus.lock.unwrap_or(ray_hit));
+            control.lock_target = focus.lock;
+            control.lock_latched = focus.lock.is_some();
+            control.lock_record = None;
+            control.melee_lock = focus.strike.or(focus.lock);
+        }
         // Camera lock turn ramp: restarts on a new id, grows by dt while < 1; a release keeps the id, so a same-id
         // re-lock turns at once [EMU, CAM-5 more lock_target_side frame 270].
         let id = lock.t.lock.filter(|_| lock.t.latch && !vehicle).map(|rec| rec.id);
@@ -281,7 +294,7 @@ pub fn update(
             let start = (origin - (player + Vec3::Y * (0.8 * body_height(&control)))).length() + 7.5;
             let from = origin + d * start;
             let hit = super::actors::course_ray_distance(from, d, 200.0).map_or(from + d * 200.0, |t| from + d * t);
-            lock.aim_hit = Some(hit);
+            lock.aim_hit = Some(host_game.aim.filter(|_| !vehicle).unwrap_or(hit));
         }
     }
     // Targeting tick 0x487d60 and the reticle process / glide every frame.

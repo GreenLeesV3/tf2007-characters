@@ -515,7 +515,7 @@ pub fn resolve(
                     let p0 = control.position + rotation * m.transform_point3(Vec3::ZERO);
                     let axis = (rotation * m.y_axis.truncate()).normalize_or_zero();
                     // Held entity bounding radius `[A+0x520]+0x10 -> +0x20` (0x4f3090).
-                    let half = control.prop_link.and_then(|(i, _, _)| props.props.get(i)).map_or(0.0, |p| p.bounding_radius);
+                    let half = control.host_load.map(|o| o.half).or_else(|| control.prop_link.and_then(|(i, _, _)| props.props.get(i)).map(|p| p.bounding_radius)).unwrap_or(0.0);
                     let len = (2.0 * half).max(1.0);
                     let p1 = p0 + axis * len;
                     let num = |k: usize| a.get(at + 2 + k).and_then(|v| tf_core::anim_config::number(v).ok()).unwrap_or(0.0);
@@ -560,7 +560,7 @@ pub fn resolve(
                     let m = preview.poi_matrix(logical)?;
                     let p0 = control.position + rotation * m.transform_point3(Vec3::ZERO);
                     let axis = (rotation * m.y_axis.truncate()).normalize_or_zero();
-                    let half = control.prop_link.and_then(|(i, _, _)| props.props.get(i)).map_or(0.0, |p| p.bounding_radius);
+                    let half = control.host_load.map(|o| o.half).or_else(|| control.prop_link.and_then(|(i, _, _)| props.props.get(i)).map(|p| p.bounding_radius)).unwrap_or(0.0);
                     combat.pole_streak = Some((p0, p0 + axis * (2.0 * half).max(1.0), combat.tick));
                 }
                 _ => {}
@@ -591,7 +591,7 @@ pub fn resolve(
         // centres x0.8 / 0.9 / 1.0 of base radius 1.0, severity by the held size, MELEEWEAPON.
         if let Some((p0, mid, p1, params, tick, serial)) = combat.pole {
             if tick + 1 >= combat.tick && control.holding {
-                let half = control.prop_link.and_then(|(i, _, _)| props.props.get(i)).map_or(0.0, |p| p.bounding_radius);
+                let half = control.host_load.map(|o| o.half).or_else(|| control.prop_link.and_then(|(i, _, _)| props.props.get(i)).map(|p| p.bounding_radius)).unwrap_or(0.0);
                 let size = (2.0 * half) as i32;
                 let param = if size >= 7 { params[2] } else if size >= 3 { params[1] } else { params[0] };
                 let level = (param as i32).clamp(0, 2);

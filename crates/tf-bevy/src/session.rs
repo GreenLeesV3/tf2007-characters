@@ -268,6 +268,8 @@ impl Session {
         app.cleanup();
         let mut s = Self { app, selection, meshes: Ids::default(), images: Ids::default(), _claim: claim };
         s.enter(config.position, config.heading)?;
+        // A host's world has places the original's levels never had.
+        s.set_rules(host::Rules { unstick: true, ..default() });
         Ok(s)
     }
 
@@ -359,6 +361,69 @@ impl Session {
         // Attacker size class 3 = the default of an ordinary robot.
         world.resource_mut::<Control>().incoming.push((impact, from, 3));
         Ok(())
+    }
+
+    /// What he does that the original does not. A new session has only `unstick`.
+    pub fn set_rules(&mut self, rules: host::Rules) {
+        self.app.world_mut().resource_mut::<Control>().rules = rules;
+    }
+
+    /// What the host's crosshair is on, until the next call (None: the original's own ray), and whether shots end there.
+    pub fn set_aim(&mut self, at: Option<Vec3>, solid: bool) {
+        let mut host = self.app.world_mut().resource_mut::<Host>();
+        (host.aim, host.aim_solid) = (at, solid);
+    }
+
+    /// The host decides whom he aims at and strikes, until the next call.
+    pub fn set_focus(&mut self, focus: host::Focus) {
+        self.app.world_mut().resource_mut::<Host>().focus = focus;
+    }
+
+    /// What he takes at the next grab press; None: nothing of the host's is within reach.
+    pub fn set_offer(&mut self, offer: Option<host::Offer>) {
+        self.app.world_mut().resource_mut::<Control>().host_offer = offer;
+    }
+
+    /// The host's thing in his hands, and where they hold it seen from his feet and heading.
+    pub fn load(&self) -> Option<(u32, Option<Mat4>)> {
+        let c = self.app.world().resource::<Control>();
+        c.host_load.map(|o| (o.id, c.host_grip))
+    }
+
+    /// What he has let go of since the last call, and whether he threw it.
+    pub fn take_released(&mut self) -> Vec<(u32, bool)> {
+        std::mem::take(&mut self.app.world_mut().resource_mut::<Control>().host_released)
+    }
+
+    /// What he held is gone.
+    pub fn lose_load(&mut self) {
+        let mut c = self.app.world_mut().resource_mut::<Control>();
+        if let Some(o) = c.host_load.take() {
+            c.host_released.push((o.id, false));
+            c.knocked_release = true;
+        }
+    }
+
+    /// Where the player's shots went off since the last call.
+    pub fn take_blasts(&mut self) -> Vec<host::Blast> {
+        std::mem::take(&mut self.app.world_mut().resource_mut::<Host>().blasts)
+    }
+
+    /// Everything the session has asked to be heard, for checks.
+    pub fn sounds(&self) -> serde_json::Value {
+        self.app.world().resource::<crate::audio::Sound>().dump()
+    }
+
+    /// Gives the player health back, up to the full.
+    pub fn heal(&mut self, amount: f32) {
+        if let Some(v) = self.app.world_mut().resource_mut::<Control>().victim.as_mut().filter(|v| !v.dead) {
+            v.health = (v.health + amount.max(0.0)).min(v.max_health);
+        }
+    }
+
+    /// The player's shots since the last call.
+    pub fn take_shots(&mut self) -> Vec<host::Fired> {
+        std::mem::take(&mut self.app.world_mut().resource_mut::<Host>().shots)
     }
 
     /// An AI Transformer with the original's fighting script. Returns its index.

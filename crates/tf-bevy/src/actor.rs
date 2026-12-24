@@ -92,11 +92,26 @@ pub struct BombStats {
 
 #[derive(Resource, Default)]
 pub struct Control {
+    /// What a host game asked for that the original does not do.
+    pub rules: super::host::Rules,
+    pub wedge: Wedge,
+    /// Something of the host's within reach, which he takes at a grab press; and the one he has in his hands (host.rs).
+    pub host_offer: Option<super::host::Offer>,
+    pub host_load: Option<super::host::Offer>,
+    /// Where his hands hold it, seen from his feet and heading.
+    pub host_grip: Option<Mat4>,
+    /// Let go since the host last asked: which, and whether it was thrown.
+    pub host_released: Vec<(u32, bool)>,
     pub enabled: bool,
     /// Host request: enter (or leave) play mode on the next tick, like the lab's Tab key.
     pub toggle: bool,
     /// This tick's shots on host targets (host.rs): (body id, impact name, damage, source).
     pub host_shots: Vec<(u32, String, f32, Vec3)>,
+    /// The player's own shots of this tick, for the host.
+    pub host_fired: Vec<super::host::Fired>,
+    pub host_blasts: Vec<super::host::Blast>,
+    /// The host drives the car: its own engine is heard, not this one.
+    pub host_drives: bool,
     pub position: Vec3,
     pub motion: tf_core::locomotion::GroundMotion,
     pub heading: f32,
@@ -871,6 +886,30 @@ impl Control {
     }
     pub fn scale_factor(&self) -> f32 {
         self.scale
+    }
+    /// For a host that drives the vehicle form itself: the ground car on `ground` (the point under it), turned
+    /// (identity = facing +Z, upright) and moving at `velocity`. False when he is not a ground car.
+    pub fn carry_vehicle(&mut self, ground: Vec3, rotation: Quat, velocity: Vec3) -> bool {
+        if self.phase != "vehicle" { return false }
+        let (Some(mut sim), Some(world)) = (self.car.take(), self.car_world.clone()) else { return false };
+        let mirror = super::driving::mirror;
+        // The reset finds the height of the resting body over its ground.
+        let ahead = rotation * Vec3::Z;
+        let level = super::driving::spawn_root(ground, ahead.x.atan2(ahead.z), 0.0);
+        sim.upright_reset::<tf_core::car::F24>(world.as_ref(), &level);
+        let rest = (sim.car.root[13] - level[13]).clamp(0.0, 1.5);
+        let (up, forward) = (mirror(rotation * Vec3::Y), mirror(ahead));
+        let right = up.cross(forward);
+        let p = mirror(ground) + up * rest;
+        let root = [right.x, right.y, right.z, 0.0, up.x, up.y, up.z, 0.0, forward.x, forward.y, forward.z, 0.0, p.x, p.y, p.z, 1.0];
+        sim.car.carry(&root, mirror(velocity).to_array());
+        let (turn, origin, heading) = super::driving::model_placement(&sim, self.vehicle_offset);
+        self.position = origin;
+        self.heading = heading;
+        self.car_rotation = Some(turn);
+        self.car = Some(sim);
+        self.host_drives = true;
+        true
     }
     pub fn jump_dump(&self) -> serde_json::Value {
         let s = &self.jump_stats;
@@ -1927,7 +1966,8 @@ pub fn control(
             let has = preview.entries.iter().any(|e| e.group.eq_ignore_ascii_case("vehicleland"));
             if has {
                 if state.car.as_ref().is_some_and(|sim| sim.car.airborne > 0.5 && !(sim.contact_speeds.sum > 0.1)) {
-                    waiting_to_land = true;
+                    // Host rule: a car at once, in the air too.
+                    waiting_to_land = !state.rules.transform_in_air;
                 } else {
                     // No early return: the car takes its step on this tick too.
                     let mut stats = std::mem::take(&mut state.jump_stats);
@@ -1970,6 +2010,10 @@ pub fn control(
                 state.phase = "robot".into();
             }
             return Ok(());
+        }
+        // Host rule: he is all robot here, so the key ends the fall or skid and is answered below.
+        if state.rules.transform_in_air && state.phase == "transform_land" && keys.just_pressed(KeyCode::KeyT) && state.can_transform {
+            state.phase = "robot".into();
         }
         if state.phase == "transform_land" {
             let (v, airborne) = state.mover.map_or((Vec3::ZERO, false), |m| (m.velocity, !m.support.supported));
@@ -2549,7 +2593,8 @@ pub fn control(
             && (keys.just_pressed(KeyCode::KeyT) || forced_transform)
             && state.can_transform
             && !state.holding
-            && (state.phase == "robot" || state.phase == "vehicle")
+            // The original waits for the ground; by the host rule he changes in a jump or a fall too.
+            && (matches!(state.phase.as_str(), "robot" | "vehicle") || state.rules.transform_in_air && matches!(state.phase.as_str(), "jump" | "fall"))
         {
             // The press only enters state 6 (sub 1 / 5): the robot's mover runs once more with a zero target, the
             // vehicle steps once more; the bodies change on the next tick (live suburbs1, 14 of 14 both ways).
@@ -2559,7 +2604,14 @@ pub fn control(
                 (_, Some((_, air))) => air.position,
                 _ => Vec3::ZERO,
             });
-            if state.phase == "robot" {
+            if state.phase != "vehicle" {
+                if matches!(state.phase.as_str(), "jump" | "fall") {
+                    // As a climb leaves a jump.
+                    let definition = state.jump_definition;
+                    if let Some(j) = state.jump.as_mut() {
+                        j.leave(&definition);
+                    }
+                }
                 state.phase = "transform_start".into();
                 state.strafe = None;
                 state.motion = default();
@@ -2925,6 +2977,10 @@ pub fn control(
                     let (p, _) = tf_core::pickup::Pickup::init(tf_core::pickup::descriptor(kind), false, false, tf_core::pickup::Request::None, false);
                     state.pickup = Some(p);
                     state.carry_kind = Some(kind);
+                    if let Some(o) = state.host_offer {
+                        // He turns to what he takes.
+                        state.target_heading_units = tf_core::specials::bearing_units(state.position, o.at);
+                    }
                     state.pickup_stats.starts += 1;
                     state.phase = "pickup".into();
                     state.motion = default();
@@ -3140,7 +3196,13 @@ pub fn control(
         // Strafe dodge (state 8 tick B): roll by the strafe sector; heading toward the stick within
         // +-90 degrees of the current heading; the roll moves by the clip's root motion.
         if let Some(mut strafe) = (!scorponok).then(|| state.strafe.take()).flatten() {
-            let can = state.ability_bits & 0x800 != 0;
+            // The dodge belongs to state 8's tick B: a jump or fall is another state, which does not run it and starts without it.
+            // Both at once fight over the clip: the roll repeats, the landing never ends, and the stick is not read.
+            let on_foot = state.jump.is_none_or(|j| j.state == tf_core::jump::State::Ordinary);
+            if !on_foot {
+                strafe.flags &= !0x38;
+            }
+            let can = on_foot && state.ability_bits & 0x800 != 0;
             strafe.dodge_enter(state.input_word & tf_core::melee::input::DODGE != 0, can);
             if let Some(group) = strafe.dodge_group() {
                 if preview.entries.iter().any(|e| e.group.eq_ignore_ascii_case(group)) {
@@ -3221,6 +3283,8 @@ pub fn control(
                 }
             }
         }
+        // A+0x660, the stick's length: over 1 on a keyboard diagonal.
+        let stick = if native_s.is_some() { pad_mag2.sqrt() } else if direction == Vec3::ZERO { 0.0 } else { 1.0 };
         let speed = match strafe_group {
             _ if scorponok && strafe_group.is_some() && dodge_group.is_none() => match strafe_group {
                 Some("strafe_n") => strafe_rate * state.strafe_speeds[0],
@@ -3228,8 +3292,9 @@ pub fn control(
                 // Standing / turning: movement (0,0,0,1) and A+0x6b0 = 0.
                 _ => 0.0,
             },
-            Some("strafe_s") => state.strafe_speeds[1],
-            Some(_) => state.strafe_speeds[0],
+            // The strafe move does not normalise the stick, the run does (live suburbs1: 15.9 m/s at 1.0, 21.8 at 1.4).
+            Some("strafe_s") => state.strafe_speeds[1] * stick,
+            Some(_) => state.strafe_speeds[0] * stick,
             None if running => state.run,
             None => state.walk,
         };
@@ -3275,11 +3340,15 @@ pub fn control(
                 air_action: air_attack,
                 strafing: state.strafe.is_some(),
                 fire: keys.pressed(KeyCode::KeyU) || keys.pressed(KeyCode::KeyI),
+                // A+0x590: no jump with his hands full.
+                busy: state.holding,
                 direction: Vec2::new(direction.x, direction.z),
-                magnitude: if direction == Vec3::ZERO { 0.0 } else { 1.0 },
+                magnitude: stick,
+                strafe_target: if mover_gated(&preview) { Vec2::ZERO } else { Vec2::new(direction.x, direction.z) * (speed * actor_scale * 0.1) },
                 ..default()
             };
             let definition = state.jump_definition;
+            jump.rough_ground = state.rules.unstick;
             let events = jump.update(&definition, &input, &view, &mut mover, dt)?;
             let mut cues: Vec<bool> = Vec::new();
             let mut launch_landed = false;
@@ -3667,6 +3736,7 @@ pub fn apply_root_motion(mut state: ResMut<Control>, preview: Res<Preview>, time
         // A+0x504 (0x416f20): the body's vertical speed just before the physics step.
         state.pre_step_vy = state.mover.map_or(0.0, |m| m.body_velocity.y);
         let was_supported = state.mover.is_none_or(|m| m.support.supported);
+        let free = pull.is_none() && !state.wall.on_wall;
         let solved = root.and_then(|root| {
             state.root_displacement = root;
             let Control { mover, world, bare_world, extras, solver_stats, dynamic_shapes, body_contacts, body_presses, .. } = &mut *state;
@@ -3695,6 +3765,7 @@ pub fn apply_root_motion(mut state: ResMut<Control>, preview: Res<Preview>, time
         });
         match solved {
             Ok(Some(foot)) => {
+                if free && state.rules.unstick { hold_when_wedged(&mut state, time.delta_secs()) } else { state.wedge = default() }
                 follow_body(&mut state);
                 // Hard contact landing decal 0x405618 (ground-contact update 0x4054a0): airborne -> grounded this tick
                 // with body vy < -15: size 1.0 at the contact point [INFERRED: vy = the pre-step body speed].
@@ -3742,6 +3813,64 @@ pub fn apply_root_motion(mut state: ResMut<Control>, preview: Res<Preview>, time
     state.stuck_time = if blocked { state.stuck_time + time.delta_secs() } else { 0.0 };
     state.root_history = default();
     thrown_creature_tail(&mut state, time.delta_secs());
+}
+
+/// HOST RULE, not native: held between steep faces, by a rock's edge or by another body he falls faster and faster
+/// without moving, and stays in the air (or in the strafe jump's roll) for good, as none of these counts as ground.
+/// The original's levels have no such places; a foreign world has. What stops a fall is ground.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Wedge {
+    last: [Vec3; 4],
+    ticks: u8,
+    /// Where he is held.
+    at: Option<Vec3>,
+    pub holds: u32,
+}
+fn hold_when_wedged(state: &mut Control, dt: f32) {
+    let airborne = state.phase == "jump" || state.phase == "fall";
+    let Control { mover: Some(m), wedge: w, extras, .. } = state else { return };
+    // The stick adds speed in the air, against a rock without end. No more than he really moves; a little for the push.
+    if airborne && w.ticks > 0 && dt > 0.0 {
+        let real = (m.position - w.last[0]).with_y(0.0).length() / dt;
+        let planar = m.velocity.with_y(0.0).clamp_length_max(real.max(8.0));
+        m.velocity = Vec3::new(planar.x, m.velocity.y, planar.z);
+    }
+    let at = m.position;
+    // On the steepest slope he covers more than 0.7 of what he would fall; this is less than 0.3.
+    let far = -1.2 * m.velocity.y * dt;
+    let near = w.ticks >= 4 && w.last.iter().all(|p| p.distance(at) < far);
+    w.last.rotate_right(1);
+    w.last[0] = at;
+    w.ticks = (w.ticks + 1).min(4);
+    if m.support.current_contact {
+        w.at = None;
+        return;
+    }
+    // Rising: a jump gets him out.
+    if m.velocity.y > 0.0 {
+        w.at = None;
+        w.ticks = 0;
+        return;
+    }
+    if w.at.is_some_and(|p| p.distance(at) > 0.4) {
+        w.at = None;
+    }
+    if w.at.is_none() {
+        if !near || m.velocity.y > -3.0 {
+            return;
+        }
+        w.at = Some(at);
+        w.holds += 1;
+        m.velocity.x = (at.x - w.last[3].x) / (3.0 * dt);
+        m.velocity.z = (at.z - w.last[3].z) / (3.0 * dt);
+    }
+    m.velocity.y = 0.0;
+    m.body_velocity.y = 0.0;
+    m.support.supported = true;
+    m.support.current_contact = true;
+    m.support.missed_contacts = 0;
+    m.support.launch_motion = false;
+    extras.ground_normal = Vec3::Y.extend(1.0);
 }
 
 /// After the body step of a thrown creature (AI actor): the grabber-ignore pair with the thrower and the thrown bit /
@@ -5302,7 +5431,7 @@ fn apply_hits(state: &mut Control, v: &mut tf_core::damage::Victim, hits: Vec<(S
                         state.corpse_group = state.ai;
                         // Death init 0x454190 releases a held object (no health write).
                         state.carried = None;
-                        if state.holding || state.prop_link.is_some() {
+                        if state.holding || state.prop_link.is_some() || state.host_load.is_some() {
                             state.release_request = Some(false);
                         }
                     }
@@ -5412,7 +5541,7 @@ fn enter_death(state: &mut Control) {
         v.dead = true;
     }
     state.carried = None;
-    if state.holding || state.prop_link.is_some() {
+    if state.holding || state.prop_link.is_some() || state.host_load.is_some() {
         state.release_request = Some(false);
     }
 }
@@ -5532,7 +5661,7 @@ impl PickupStats {
 fn knock_release(state: &mut Control) {
     // A carried creature's link ends with the release: it sees its grabber recoiling and drops (creature.rs).
     state.carried = None;
-    if state.holding || state.prop_link.is_some() {
+    if state.holding || state.prop_link.is_some() || state.host_load.is_some() {
         state.release_request = Some(true);
         state.knocked_release = true;
     }
@@ -5701,13 +5830,13 @@ fn run_pickup(state: &mut Control, lib: &Library, source: &Source, preview: &mut
     let drop_group = p.desc.drop;
     let no_clip = !preview.entries.iter().any(|e| e.group.eq_ignore_ascii_case(drop_group));
     let finished = preview.group_active(drop_group, false) && preview.primary_layer().is_some_and(|l| l.progress >= 1.0);
-    if p.drop_release && state.prop_link.is_some() && (state.carry_marker || no_clip || finished) {
+    if p.drop_release && (state.prop_link.is_some() || state.host_load.is_some()) && (state.carry_marker || no_clip || finished) {
         state.drop_release_due = true;
     }
     // The throw release test just before it (0x46cf87..0x46cfae) [Observed]: holding (A+0x590), the throw flag 0x100
     // and the stored CARRYPOS parameter 2.0 -> throw 0x44d730 (props or the carried creature). TICK-2: both releases
     // run here, at the tick head, not after this tick's state update.
-    if p.throw_release && (state.prop_link.is_some() || state.carried.is_some()) && state.carry_marker {
+    if p.throw_release && (state.prop_link.is_some() || state.host_load.is_some() || state.carried.is_some()) && state.carry_marker {
         state.throw_release_due = true;
     }
     let mut stats = std::mem::take(&mut state.jump_stats);
@@ -5757,6 +5886,9 @@ fn run_pickup(state: &mut Control, lib: &Library, source: &Source, preview: &mut
         // target.
         let target = if state.ai {
             state.aim_point
+        } else if state.host_load.is_some() {
+            // The host's crosshair says where it goes.
+            state.lock_target.or(state.aim_point)
         } else if state.aim_point.is_some() || state.robot_camera_pitch.is_some() {
             state.lock_target
         } else {

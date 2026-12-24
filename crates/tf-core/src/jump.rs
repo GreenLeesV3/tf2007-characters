@@ -214,6 +214,8 @@ pub struct Input {
     pub magnitude: f32,
     /// actor+0x590 busy marker; nonzero blocks the jump branch.
     pub busy: bool,
+    /// Planar velocity the strafe move asks for (the strafe jump keeps running it), m/s.
+    pub strafe_target: Vec2,
     /// Current state is strafe (8), and the fire bits (input & 0x18).
     pub strafing: bool,
     pub fire: bool,
@@ -252,6 +254,8 @@ pub struct Actor {
     slam_started: bool,
     pub slams: u32,
     pub double_jumps: u32,
+    /// HOST RULE, not native: the strafe jump forgives rough ground. Off: the original's.
+    pub rough_ground: bool,
 }
 
 impl Actor {
@@ -275,6 +279,7 @@ impl Actor {
             slam_started: false,
             slams: 0,
             double_jumps: 0,
+            rough_ground: false,
         }
     }
 
@@ -575,7 +580,9 @@ impl Actor {
                                         body_velocity: controller.body_velocity,
                                         direction: Vec3::Y,
                                         power: definition.jump_power,
-                                        airborne: self.airborne,
+                                        // HOST RULE, not native: he stood when it was pressed. On rough ground he may be off it
+                                        // one tick later, and would roll on the spot for the whole clip.
+                                        airborne: self.airborne && !self.rough_ground,
                                         already_launching: self.grace.active,
                                         special_surface: false,
                                         allow_airborne: false,
@@ -589,10 +596,20 @@ impl Actor {
                                     }
                                     events.push(Event::Impulse { applied: step.applied });
                                     self.one_shot = false;
+                                    if self.rough_ground && !step.applied {
+                                        self.state = State::StrafeJump { substate: 2 };
+                                    }
+                                }
+                                // HOST RULE, not native: down again before the clip ends (a ledge, a slope, a rock).
+                                else if self.rough_ground && !self.grace.active && !self.airborne {
+                                    self.requested_group = Some(GROUP_STRAFEJUMP_LAND);
+                                    self.requested_flags = 5;
+                                    self.state = State::StrafeJump { substate: 3 };
+                                    events.push(Event::LandingCue { slam: false });
                                 }
                                 // enter -> fall at the clip end, with the landing sample (0x465b3d:
                                 // the strafe jump's "land" sound plays at the top of the jump).
-                                if view.strafe_enter_active && view.primary_progress >= 1.0 {
+                                if matches!(self.state, State::StrafeJump { substate: 1 }) && view.strafe_enter_active && view.primary_progress >= 1.0 {
                                     self.request(view, GROUP_STRAFEJUMP_FALL);
                                     self.state = State::StrafeJump { substate: 2 };
                                     events.push(Event::LandingSound { row: Self::sound_row(definition, 13, 15) });
@@ -641,18 +658,8 @@ impl Actor {
         }
         // B. movement callback of the current state.
         match self.state {
-            State::StrafeJump { .. } => {
-                let step = traversal::air_step(
-                    controller.velocity,
-                    input.direction,
-                    input.magnitude,
-                    definition.jump_movement_scale,
-                    dt,
-                    2,
-                    self.movement_enabled,
-                )?;
-                controller.velocity = step.velocity;
-            }
+            // Tick B 0x465a10 is the strafe move: it only sets the mover's target.
+            State::StrafeJump { .. } => {}
             State::Jump { substate } => {
                 let step = traversal::air_step(
                     controller.velocity,
@@ -668,6 +675,16 @@ impl Actor {
             }
             State::Fall => self.fall_movement(definition, input, controller, dt)?,
             State::Ordinary => {}
+        }
+        // The mover's planar seek 0x4069c0, which every state's callback is followed by. Jump and fall ask for no
+        // velocity, so it is what limits the stick's push in the air (30 / 1.386 = 21.6 m/s at scale 1). Ordinary
+        // movement does its own in the host. [Observed; live suburbs1: 338 of 338 falling frames push 29.8..30.8]
+        if self.state != State::Ordinary {
+            let target = if matches!(self.state, State::StrafeJump { .. }) { input.strafe_target } else { Vec2::ZERO };
+            let rate = self.seek_rate();
+            let k = 1.0 - (-rate * dt).exp2();
+            controller.velocity.x += (target.x - controller.velocity.x) * k;
+            controller.velocity.z += (target.y - controller.velocity.z) * k;
         }
         // C. airborne marker from prior support, fall timer, launch grace.
         if controller.support.supported {
@@ -687,6 +704,19 @@ impl Actor {
         }
         self.landing_cooldown = (self.landing_cooldown - dt).max(0.0);
         Ok(events)
+    }
+
+    /// How fast 0x4069c0 pulls the planar velocity to its target (0x406a1d..0x406b27): the k of 1 - 2^(-k dt).
+    fn seek_rate(&self) -> f32 {
+        if !self.movement_enabled {
+            0.0
+        } else if self.grace.active {
+            2.0
+        } else if self.airborne {
+            0.0
+        } else {
+            10.0
+        }
     }
 
     /// Fall movement 0x40fc60: additive planar acceleration, no damping branch.
@@ -884,5 +914,49 @@ mod tests {
         assert!(a.heading_direction.is_some());
         a.update(&d, &Input::default(), &view(), &mut c, 0.1).unwrap();
         assert!((c.velocity.x - 5.0).abs() < 1e-6);
+    }
+
+    /// A running jump of the original's BumbleBee, measured at 30 fps with the stick full forward: 13.36 m/s at the
+    /// launch, 18.05 twenty frames later. He never gathers speed without end.
+    #[test]
+    fn a_running_jump_gains_what_the_original_gains() {
+        let d = definition();
+        let input = Input { direction: Vec2::X, magnitude: 1.0, ..Default::default() };
+        let run = |frames: usize| {
+            let mut a = Actor::new(&d);
+            a.state = State::Fall;
+            a.movement_enabled = true;
+            a.airborne = true;
+            a.grace.launch();
+            let mut c = Controller::new(Profile::resize(2.0, 1.4, DEFAULT_MARGIN).unwrap(), Vec3::new(0.0, 50.0, 0.0));
+            c.velocity = Vec3::new(13.36, 0.0, 0.0);
+            for _ in 0..frames {
+                a.update(&d, &input, &view(), &mut c, 1.0 / 30.0).unwrap();
+            }
+            c.velocity.x
+        };
+        assert!((run(1) - 13.70).abs() < 0.02, "{}", run(1));
+        assert!((run(20) - 18.05).abs() < 0.03, "{}", run(20));
+        assert!(run(600) < 21.7);
+    }
+
+    /// In the strafe jump he comes to the strafe's own speed; stepping off a ledge nothing pulls at him.
+    #[test]
+    fn the_strafe_jump_seeks_the_strafe_speed() {
+        let d = definition();
+        let input = Input { direction: Vec2::X, magnitude: 1.0, strafe_target: Vec2::new(16.0, 0.0), ..Default::default() };
+        let mut a = Actor::new(&d);
+        a.state = State::StrafeJump { substate: 2 };
+        a.movement_enabled = true;
+        a.airborne = true;
+        let mut c = Controller::new(Profile::resize(2.0, 1.4, DEFAULT_MARGIN).unwrap(), Vec3::new(0.0, 50.0, 0.0));
+        c.velocity = Vec3::new(10.0, 0.0, 0.0);
+        a.update(&d, &input, &view(), &mut c, 1.0 / 30.0).unwrap();
+        assert_eq!(c.velocity.x, 10.0);
+        a.grace.launch();
+        for _ in 0..300 {
+            a.update(&d, &input, &view(), &mut c, 1.0 / 30.0).unwrap();
+        }
+        assert!((c.velocity.x - 16.0).abs() < 0.01, "{}", c.velocity.x);
     }
 }

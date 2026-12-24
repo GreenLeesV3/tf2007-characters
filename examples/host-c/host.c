@@ -581,6 +581,14 @@ static TfState play(float seconds, uint32_t buttons, float x, float y) {
     return s;
 }
 
+/* The transform key at the top of a jump. */
+static TfState change_in_a_jump(void) {
+    play(0.1f, TF_DOWN, 0, 0);
+    play(0.4f, 0, 0, 0);
+    play(0.1f, TF_UP, 0, 0);
+    return play(0.1f, 0, 0, 0);
+}
+
 static void scripted(const char *dir) {
     TfTarget t = {1, TF_TARGET_LOCKABLE | TF_TARGET_SOLID, {0, 4, 25}, 1.5f, 4, 0};
     TfState s = play(1, 0, 0, 0);
@@ -603,6 +611,19 @@ static void scripted(const char *dir) {
     check(tf_ai_state(ai, &other) == TF_OK && other.health > 0, "an AI Transformer is there");
     picture(dir, "3-enemy");
     check(tf_remove_ai(ai) == TF_OK && tf_ai_state(ai, &other) == TF_NOT_FOUND, "and leaves");
+    must(tf_teleport(0, 0, -150, 0), "teleport");
+    play(1, 0, 0, 0);
+    s = change_in_a_jump();
+    check(s.body == TF_ROBOT && s.position[1] > 1, "changes form only on the ground, as in the original");
+    play(2, 0, 0, 0);
+    check(tf_set_rules(1u << 31) == TF_BAD_ARGUMENT && tf_set_rules(TF_RULE_UNSTICK | TF_RULE_TRANSFORM_IN_AIR) == TF_OK, "takes the host's rules");
+    s = change_in_a_jump();
+    check(s.body != TF_ROBOT && s.position[1] > 1, "changes in a jump when the host allows it");
+    must(tf_set_rules(TF_RULE_UNSTICK), "rules");
+    play(4, 0, 0, 0);
+    play(0.1f, TF_UP, 0, 0);
+    s = play(7, 0, 0, 0); /* a jet slides for about four seconds */
+    check(s.body == TF_ROBOT, "and back");
     must(tf_teleport(0, 0, -150, 0), "teleport");
     play(1, 0, 0, 0);
     play(0.1f, TF_UP, 0, 0);
