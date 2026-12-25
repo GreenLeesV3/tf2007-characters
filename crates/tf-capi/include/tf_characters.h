@@ -16,7 +16,7 @@ extern "C" {
 
 #define TF_MAGIC 0x31434654u
 #define TF_MAJOR 1u /* another major: do not use the library */
-#define TF_MINOR 1u /* a higher minor only adds calls */
+#define TF_MINOR 3u /* a higher minor only adds calls */
 
 enum {
     TF_OK = 0,
@@ -63,8 +63,15 @@ enum { TF_BLEND_OPAQUE, TF_BLEND_MASK, TF_BLEND_ALPHA, TF_BLEND_ADD, TF_BLEND_MU
 /* tf_set_rules: what he does that the original does not. */
 enum {
     TF_RULE_TRANSFORM_IN_AIR = 1, /* changes form in a jump or a fall too */
-    TF_RULE_UNSTICK = 2           /* cannot hang between steep faces or roll on the spot on rough ground */
+    TF_RULE_UNSTICK = 2,          /* cannot hang between steep faces or roll on the spot on rough ground */
+    TF_RULE_LIMIT_FALL = 4,       /* falls at 60 m/s at most (since 1.2) */
+    TF_RULE_FULL_SWING = 8,       /* a pole he swings hits every target before him within its reach (since 1.3) */
+    TF_RULE_PLAIN_BOSSES = 16     /* every hit hurts Barricade, BumbleBee, Ironhide and Megatron as AI (since 1.3) */
 };
+/* AI Transformers (since 1.3). */
+enum { TF_FOE_NEAREST = 0, TF_FOE_NOBODY = 1, TF_FOE_PLAYER = 2, TF_FOE_AI = 3, TF_FOE_TARGET = 4 };
+enum { TF_ORDER_FIGHT = 0, TF_ORDER_WAIT = 1, TF_ORDER_GO = 2, TF_ORDER_FOLLOW = 3 };
+enum { TF_FORM_FREE = 0, TF_FORM_ROBOT = 1, TF_FORM_VEHICLE = 2 };
 enum { TF_OPEN_AUDIO = 1, TF_OPEN_NO_INTERPOLATION = 2 };
 
 typedef struct {
@@ -126,7 +133,7 @@ typedef struct {
     float cutoff;
     uint32_t cull;        /* 0 back faces, 1 front faces, 2 none */
     uint32_t textures[5]; /* base, layer 1, specular, normal, environment cube; 0 = none */
-    uint32_t reserved;
+    uint32_t owner;       /* 0 nobody's, 1 the player's, 2 + index an AI Transformer's (since 1.3; 0 before) */
     float params[18][4];  /* docs/CONTRACT.md */
 } TfDraw;
 
@@ -176,7 +183,7 @@ int32_t tf_set_world(const TfTriangle *triangles, uint32_t count);
 int32_t tf_set_input(const TfInput *input);
 int32_t tf_set_targets(const TfTarget *targets, uint32_t count);
 int32_t tf_set_camera(const TfCamera *camera); /* NULL: the original's camera */
-int32_t tf_set_rules(uint32_t rules);           /* TF_RULE_ bits; a new session has TF_RULE_UNSTICK */
+int32_t tf_set_rules(uint32_t rules);           /* TF_RULE_ bits; a new session has TF_RULE_UNSTICK | TF_RULE_LIMIT_FALL */
 /* What the host's crosshair is on; NULL: the original's ray. solid: shots end there. */
 int32_t tf_set_aim(const float point[3], uint32_t solid);
 /* on: the host decides whom he keeps his aim on and whom his blows go for (NULL: nobody); 0: the original's lock-on. */
@@ -188,12 +195,23 @@ int32_t tf_set_volume(float volume);            /* 0 to 1, from any thread; at 0
 int32_t tf_heal(float amount);
 
 int32_t tf_teleport(float x, float y, float z, float heading);
-/* The ground car where the host drives it: the point under it, quaternion x y z w (identity = facing +Z), velocity. */
+/* His vehicle where the host moves it: a car (the point under it) or a flyer (his reported position), quaternion x y z w (identity = facing +Z),
+   velocity. Said every tick; a flyer not told for four ticks flies by himself again. A flyer that crashes falls by himself. */
 int32_t tf_carry_vehicle(const float position[3], const float rotation[4], const float velocity[3]);
 int32_t tf_change_character(const char *character);
 int32_t tf_damage_player(const char *impact, float x, float y, float z); /* from a point */
 int32_t tf_spawn_ai(const char *character, float x, float y, float z);   /* -> index */
 int32_t tf_remove_ai(uint32_t index);
+/* Since 1.3. Without these calls an AI Transformer is the player's enemy and fights only him, as in the original. */
+int32_t tf_ai_side(uint32_t index, uint32_t ally);                       /* 1: on the player's side */
+int32_t tf_ai_set_foe(uint32_t index, uint32_t foe, uint32_t id);        /* TF_FOE_; id: an AI index or a target's id */
+int32_t tf_ai_foe(uint32_t index, uint32_t *id);                         /* -> TF_FOE_ it fights now; id may be NULL */
+int32_t tf_ai_order(uint32_t index, uint32_t order, const float to[3], float near_enough); /* TF_ORDER_; to: only to go */
+int32_t tf_ai_form(uint32_t index, uint32_t form);                       /* TF_FORM_ */
+int32_t tf_ai_damage(uint32_t index, const char *impact, float x, float y, float z);
+int32_t tf_ai_heal(uint32_t index, float amount);
+int32_t tf_ai_teleport(uint32_t index, float x, float y, float z, float heading);
+int32_t tf_ai_carry_vehicle(uint32_t index, const float position[3], const float rotation[4], const float velocity[3]);
 int32_t tf_spawn_prop(const char *prop, float x, float y, float z);      /* "block", "pole", "small" or a name */
 
 int32_t tf_advance(float dt); /* one host frame -> simulation ticks run */
@@ -205,6 +223,10 @@ int32_t tf_camera(TfCamera *out);
 int32_t tf_take_hits(TfHit *out, uint32_t cap);  /* -> count */
 int32_t tf_take_shots(TfShot *out, uint32_t cap); /* the player's own shots -> count */
 int32_t tf_take_blasts(TfBlast *out, uint32_t cap); /* where they went off -> count */
+/* The same three of the AI Transformers; by[i]: the index of the one out[i] is from. */
+int32_t tf_take_ai_hits(uint32_t *by, TfHit *out, uint32_t cap);
+int32_t tf_take_ai_shots(uint32_t *by, TfShot *out, uint32_t cap);
+int32_t tf_take_ai_blasts(uint32_t *by, TfBlast *out, uint32_t cap);
 int32_t tf_load_held(TfLoad *out);
 int32_t tf_take_released(TfReleased *out, uint32_t cap); /* what he let go of -> count */
 int32_t tf_sounds(char *out, uint32_t cap);      /* what was heard, as JSON -> length */

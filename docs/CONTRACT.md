@@ -32,7 +32,8 @@ positions and swap two corners of every triangle.
 | The player's health, knock-back and death | characters | `tf_damage_player` with one of the original's impacts |
 | Reviving, respawning | host | `tf_change_character` (same or another name): full health in the same place |
 | Camera | either | read `tf_camera` (the original's camera), or `tf_set_camera` with yours |
-| Transformers as enemies | characters | `tf_spawn_ai`: the original's fighting script. They fight the player only |
+| Transformers as enemies | characters | `tf_spawn_ai`: the original's fighting script. They fight the player only, unless the host makes sides (below) |
+| Transformers as allies | characters | `tf_ai_side`, `tf_ai_order`: they fight the other side, follow, wait or go where they are told |
 | Saves, menus, missions, HUD, pausing | host | `TfState` has what a HUD needs. To pause, stop calling `tf_advance` |
 | Sound | characters, optional | `TF_OPEN_AUDIO` plays on the default device; without it there is none |
 
@@ -98,13 +99,40 @@ objects takes over what it needs; each call holds until the next one.
 | `tf_take_shots`, `tf_take_blasts` | the player's shots (muzzle, direction, weapon) and where they went off |
 | `tf_set_offer` | something of the host's he takes at the next grab press: a block, a pole or something small |
 | `tf_load_held`, `tf_take_released`, `tf_lose_load` | where his hands hold it, when he lets go or throws, and "it is gone" |
-| `tf_carry_vehicle` | the ground car follows a car the host drives; its engine is then silent |
+| `tf_carry_vehicle` | his car, jet or helicopter follows one the host moves; its engine is then silent. Call it every frame: a flyer not told for four ticks flies by himself again, and one that is shot down falls by himself |
 | `tf_heal`, `tf_set_volume` | health back; how loud everything is (from any thread) |
 | `tf_set_rules` | what he does that the original does not, see below |
 
 `TF_RULE_UNSTICK` is on in a new session. The original's levels have no steep clefts; in other worlds he could hang
 between two faces, falling on the spot, or roll in place on rough ground. `TF_RULE_TRANSFORM_IN_AIR` is off: with
-it he changes form in a jump or a fall too, and is a car before the wheels touch down.
+it he changes form in a jump or a fall too, and is a car before the wheels touch down. `TF_RULE_LIMIT_FALL` (since
+1.2) is on: he falls at 60 m/s at most, so that from very high up he cannot pass through the ground.
+Under a roof (since 1.3) `TF_RULE_UNSTICK` also ends his jump: the original lets him hang there until gravity has used
+up his speed. `TF_RULE_FULL_SWING` (since 1.3) is off: with it a pole he swings hits every target in front of him
+as far as it reaches. The original tests the pole at one moment of the swing, where a tall character's passes over or
+beside someone of human size.
+`TF_RULE_PLAIN_BOSSES` (since 1.3) is off: in the original Barricade, BumbleBee, Ironhide and Megatron as opponents
+take damage only after an opening, such as a thrown object that hit them, and hardly any from shots. With it they
+fight as they do in that opening, and the player and his allies can beat them with fists and guns.
+`tf_set_rules` replaces all of them: name every rule you want to keep. They hold for the AI Transformers too.
+
+## Several Transformers
+
+Since 1.3. `index` is what `tf_spawn_ai` answered. Without these calls nothing changes: every AI Transformer is the
+player's enemy and fights only him, as in the original.
+
+| Call | What it does |
+|---|---|
+| `tf_ai_side` | 1: on the player's side. Friends do not hurt each other, and the player's lock-on skips them |
+| `tf_ai_set_foe`, `tf_ai_foe` | whom it fights: the nearest of the other side (`TF_FOE_NEAREST`), nobody, the player, another AI Transformer or one of the host's targets, whatever its side; and whom it fights now. When the one the host named is gone, it takes the nearest again |
+| `tf_ai_order` | fight (an ally with nobody to fight follows the player), wait, go to a point, or follow the player; until the next order |
+| `tf_ai_form` | robot, vehicle, or as it likes: on the way after the player it is a vehicle when he is one |
+| `tf_ai_damage`, `tf_ai_heal`, `tf_ai_teleport`, `tf_ai_carry_vehicle` | the same as for the player |
+| `tf_take_ai_hits`, `tf_take_ai_shots`, `tf_take_ai_blasts` | what they did to the host's targets, their shots and where those went off, each with the index of the one it was. Ask every frame or not at all: only the latest are kept |
+| `TfDraw.owner` | whose body or weapon a draw is |
+
+In a host's world they walk around what is in their way, but they have no map: out of a courtyard or through a
+building the host leads them from point to point with `TF_ORDER_GO`.
 
 ## Drawing
 
@@ -160,7 +188,7 @@ vectors 9 to 17 with your scene's light if the characters should match it.
 * Close the session with `tf_close` before the process ends; a debug build aborts otherwise.
 * The environment cube is looked up with z negated (see the shader).
 * Props cannot be removed one by one; `tf_close` removes them. They are drawn as plain boxes.
-* AI Transformers find no path around the host's buildings: they go straight for the player.
+* AI Transformers know no paths in the host's world: they feel their way around one obstacle at a time.
 * The original's HUD, music, dialogue, missions and level scripts are not part of the library.
 * Starscream and Scorponok cannot climb, as in the original.
 * What works, what does not, and how it was checked: [STATUS.md](STATUS.md).

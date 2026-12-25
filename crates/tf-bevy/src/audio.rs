@@ -516,7 +516,7 @@ pub fn update(
         }
     }
     let mut loop_requests = std::mem::take(&mut control.loops_wanted);
-    if control.host_drives && control.car.is_some() {
+    if (control.host_drives && control.car.is_some()) || control.host_flies > 0 {
         loop_requests.retain(|r| r.emitter != "vehicle");
     }
     let silent = volume() <= 0.0;

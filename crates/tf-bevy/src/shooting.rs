@@ -301,6 +301,16 @@ pub fn actor_team(ai: bool) -> u32 {
     if ai { 2 } else { 1 }
 }
 
+fn team(c: &Control) -> u32 {
+    actor_team(c.ai && !c.friend)
+}
+
+/// The body of another actor or of a host target, for a shooter of `team`: an AI actor's own record, on the other side.
+fn opposite(radius: f32, team: u32) -> Damageable {
+    let own = 3 - team;
+    Damageable { flags_a8: (own as u8) << 2, flags_aa: if own == 1 { 0x14 } else { 0x0c }, creature: Some(tf_core::firing::Creature { is_player: false, team: own }), ..npc_damageable(radius, false) }
+}
+
 /// The shooter's opponent as a creature record (the lab NPC for the player, the player for an AI actor):
 /// the given bounding radius, the actor setup's susceptibility (EXPLOSION 0.5, shield.rs
 /// ACTOR_SUSCEPTIBILITY), its team and the team permissions +0xaa of the record init 0x4faad0 (team 1:
@@ -667,7 +677,9 @@ pub fn update(
             npc_target.radius = radius;
             (centre, &mut *npc_target)
         });
-        let hosts = host_targets.targets.iter().enumerate().filter(|_| !control.ai).map(|(i, t)| (super::host::TARGET_BASE + i as u32, t.spheres().collect(), npc_damageable(t.radius, false))).collect();
+        let side = team(&control);
+        let mut hosts: Vec<_> = host_targets.targets.iter().enumerate().map(|(i, t)| (super::host::TARGET_BASE + i as u32, t.spheres().collect(), opposite(t.radius, side))).collect();
+        hosts.extend(control.shot_bodies.iter().map(|(id, at, r)| (*id, vec![(*at, *r)], opposite(*r, side))));
         let stop = host_targets.aim.filter(|_| host_targets.aim_solid && !control.ai).map(|p| (p, 1.0 + 0.2 * p.distance(control.position)));
         let mut host = LabHost { world, target, centre: combat.target.center, npc, hosts, stats, stop };
         // TICK-3: the projectile manager's update 0x509670 sits at index 3 of the systems table [0x7403b0], before
@@ -723,7 +735,7 @@ pub fn update(
                         projectile: 0,
                         muzzle,
                         direction,
-                        team: actor_team(control.ai),
+                        team: team(&control),
                         lock: None,
                         // def+0x61c[slot]: [INFERRED 1.0]
                         s0: 1.0,
@@ -813,7 +825,7 @@ pub fn update(
                     projectile: 0,
                     muzzle,
                     direction,
-                    team: actor_team(control.ai),
+                    team: team(&control),
                     lock: None,
                     s0: 1.0,
                     m: 1.0,
@@ -936,7 +948,7 @@ pub fn update(
                 projectile: 0,
                 muzzle,
                 direction,
-                team: actor_team(control.ai),
+                team: team(&control),
                 lock: None,
                 s0: 1.0,
                 m: 1.0,
@@ -1067,6 +1079,13 @@ pub fn update(
         }
         // Creature damage on the lab NPC body -> its damage handler (npc.rs), by impact name.
         for (body, impact, sus, source) in host.stats.creature_damage.drain(..) {
+            if body >= super::sides::ACTOR_BASE {
+                match defs.tables.impacts.iter().find(|(_, v)| **v == impact) {
+                    Some((name, _)) => control.actor_shots.push(((body - super::sides::ACTOR_BASE) as usize, name.to_ascii_uppercase(), source)),
+                    None => host.stats.creature_damage_unnamed += 1,
+                }
+                continue;
+            }
             if body >= super::host::TARGET_BASE {
                 match defs.tables.impacts.iter().find(|(_, v)| **v == impact) {
                     Some((name, _)) => control.host_shots.push((body, name.to_ascii_uppercase(), combat.impact_damage(name) * sus, source)),
@@ -1090,14 +1109,12 @@ pub fn update(
         for (efx, centre) in host.stats.explosion_points.drain(..) {
             let Some(efx) = efx else { continue };
             let e = defs.explosion(efx);
-            if !control.ai {
-                let slot = weapons.iter().zip(weapon_types.iter()).position(|(w, t)| {
-                    let i = if w.projectile == tf_core::firing::PROJECTILE_NONE { *t } else { w.projectile };
-                    i < tf_core::firing::PROJECTILE_NONE && defs.projectile(i).explosion == efx
-                });
-                if let Some(slot) = slot {
-                    control.host_blasts.push(super::host::Blast { slot: slot as u8, at: centre, radius: e.radius });
-                }
+            let slot = weapons.iter().zip(weapon_types.iter()).position(|(w, t)| {
+                let i = if w.projectile == tf_core::firing::PROJECTILE_NONE { *t } else { w.projectile };
+                i < tf_core::firing::PROJECTILE_NONE && defs.projectile(i).explosion == efx
+            });
+            if let Some(slot) = slot {
+                control.host_blasts.push(super::host::Blast { slot: slot as u8, at: centre, radius: e.radius });
             }
             // Camera shake (0x50592d): CameraShakeTime > 0 -> (Time, Amp, Freq, 1.0) with the falloff.
             if e.camera_shake_time > 0.0 {

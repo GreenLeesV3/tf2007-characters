@@ -112,6 +112,8 @@ pub struct Control {
     pub host_blasts: Vec<super::host::Blast>,
     /// The host drives the car: its own engine is heard, not this one.
     pub host_drives: bool,
+    /// The host flies the jet or helicopter: for so many more ticks the flight model rests.
+    pub host_flies: u8,
     pub position: Vec3,
     pub motion: tf_core::locomotion::GroundMotion,
     pub heading: f32,
@@ -141,7 +143,7 @@ pub struct Control {
     pub dig: tf_core::dig::DigState,
     has_dig: bool,
     can_run: bool,
-    can_transform: bool,
+    pub can_transform: bool,
     can_punch: bool,
     can_kick: bool,
     pub family: Option<Family>,
@@ -520,6 +522,12 @@ pub struct Control {
     pub world_spheres: Vec<(Vec3, f32)>,
     /// Projectile / explosion damage on the lab NPC this tick: (impact name, susceptibility, source).
     pub npc_projectile_hits: Vec<(String, f32, Vec3)>,
+    /// An AI actor that fights on the player's side now (sides.rs): its shots are of his team.
+    pub friend: bool,
+    /// Other actors its shots can hit: body id (`sides::ACTOR_BASE` + attacker id), centre, bounding radius.
+    pub shot_bodies: Vec<(u32, Vec3, f32)>,
+    /// Hits of its shots on them: attacker id, impact name, source.
+    pub actor_shots: Vec<(usize, String, Vec3)>,
     /// Knock / recoil sweeps this actor's explosions made this tick (0x438af0), and the levels of
     /// the sweeps that reached it (applied with its hits).
     pub knocks_out: Vec<tf_core::damage::Knock>,
@@ -888,9 +896,36 @@ impl Control {
         self.scale
     }
     /// For a host that drives the vehicle form itself: the ground car on `ground` (the point under it), turned
-    /// (identity = facing +Z, upright) and moving at `velocity`. False when he is not a ground car.
+    /// (identity = facing +Z, upright) and moving at `velocity`. A jet or helicopter goes to `ground` itself, the
+    /// place its state reports. False when he has no vehicle form.
     pub fn carry_vehicle(&mut self, ground: Vec3, rotation: Quat, velocity: Vec3) -> bool {
         if self.phase != "vehicle" { return false }
+        if let Some((spec, mut air)) = self.flight {
+            // Shot down: the wreck falls by itself.
+            if self.air_crash.is_some() { return true }
+            let mirror = super::driving::mirror;
+            let (up, forward) = (mirror(rotation * Vec3::Y), mirror(rotation * Vec3::Z));
+            let right = up.cross(forward);
+            let o = self.vehicle_offset;
+            air.position = mirror(ground) - right * o.x - up * o.y - forward * o.z;
+            air.previous_position = air.position;
+            air.velocity = mirror(velocity);
+            air.last_velocity = air.velocity;
+            air.speed = velocity.length();
+            air.heading = forward.with_y(0.0).normalize_or(air.heading);
+            air.forward = air.heading;
+            air.right = Vec3::Y.cross(air.heading);
+            air.target_y = air.position.y;
+            (air.pitch, air.bank, air.pitch_target, air.bank_target, air.boosting) = (0.0, 0.0, 0.0, 0.0, false);
+            let p = air.position;
+            let hull = [right.x, right.y, right.z, 0.0, up.x, up.y, up.z, 0.0, forward.x, forward.y, forward.z, 0.0, p.x, p.y, p.z, 1.0];
+            let (turn, origin, heading) = super::driving::placement(&hull, o);
+            (self.position, self.heading, self.car_rotation) = (origin, heading, Some(turn));
+            self.air_body = Some(mirror(p));
+            self.flight = Some((spec, air));
+            self.host_flies = 4;
+            return true;
+        }
         let (Some(mut sim), Some(world)) = (self.car.take(), self.car_world.clone()) else { return false };
         let mirror = super::driving::mirror;
         // The reset finds the height of the resting body over its ground.
@@ -2389,13 +2424,25 @@ pub fn control(
             // While crashing the flight model does not run (A+0xa2c |= 0x10: the matrix follows the hull).
             let crashing = state.air_crash.is_some();
             // Out of flight or crashing: the flying hull leaves the world (0x42b4f0) [the crash body is its own].
-            if (state.flight.is_none() || crashing) && state.air_hull_placed {
+            // The host flies: it goes where `carry_vehicle` put it, and nothing of it is left in this world to touch anything.
+            let carried = state.host_flies > 0 && state.phase == "vehicle" && !crashing;
+            state.host_flies = state.host_flies.saturating_sub(1);
+            // Out of the vehicle form the host's driving is over: his own engine is heard the next time.
+            state.host_drives &= state.phase == "vehicle";
+            if carried {
+                state.air_nose_transform = false;
+                if let (Some(id), true, Some(w)) = (state.air_sphere, state.air_sphere_placed, props.as_mut().and_then(|p| p.world.as_mut()).map(|(w, _)| w)) {
+                    super::props::park_body(w, id);
+                }
+                state.air_sphere_placed = false;
+            }
+            if (state.flight.is_none() || crashing || carried) && state.air_hull_placed {
                 if let (Some(id), Some(w)) = (state.air_hull, props.as_mut().and_then(|p| p.world.as_mut()).map(|(w, _)| w)) {
                     super::props::park_body(w, id);
                 }
                 state.air_hull_placed = false;
             }
-            if let Some((spec, mut air)) = state.flight.filter(|_| !crashing) {
+            if let Some((spec, mut air)) = state.flight.filter(|_| !crashing && !carried) {
                 // AI flyer: CarDrive on an air vehicle sets the scripted goal (0x43f350 -> 0x41c250:
                 // arrival 1 m past the goal on the line of approach); the follower flies it.
                 if let Some(mut br) = state.bombing_run.take().filter(|_| state.ai) {
@@ -3699,6 +3746,10 @@ pub fn apply_root_motion(mut state: ResMut<Control>, preview: Res<Preview>, time
             }
         }
     }
+    // HOST RULE, not native.
+    if physical && state.rules.limit_fall && let Some(m) = state.mover.as_mut() {
+        m.velocity.y = m.velocity.y.max(-super::host::FALL_LIMIT);
+    }
     if physical {
         // Climb: jump_on_roof's planar root carries the vault past its planned end (suburbs1 rows 3518-3530).
         let ordinary_root = matches!(state.phase.as_str(), "robot" | "climb" | "attack" | "block" | "counter" | "dodge" | "recoil" | "special" | "pickup"
@@ -3825,6 +3876,9 @@ pub struct Wedge {
     /// Where he is held.
     at: Option<Vec3>,
     pub holds: u32,
+    /// Ticks a roof has kept him from rising, and how often one took his speed.
+    roof: u8,
+    pub roofs: u32,
 }
 fn hold_when_wedged(state: &mut Control, dt: f32) {
     let airborne = state.phase == "jump" || state.phase == "fall";
@@ -3836,6 +3890,16 @@ fn hold_when_wedged(state: &mut Control, dt: f32) {
         m.velocity = Vec3::new(planar.x, m.velocity.y, planar.z);
     }
     let at = m.position;
+    // Under a roof the original keeps the upward speed until gravity has used it up (character-solver.md, the
+    // recorded ceiling jump), and he hangs there meanwhile. The first tick of a jump has not moved him yet.
+    let blocked = airborne && dt > 0.0 && m.velocity.y > 2.0 && (at.y - w.last[0].y) / dt < 0.2 * m.velocity.y;
+    w.roof = if blocked { w.roof + 1 } else { 0 };
+    if w.roof >= 2 {
+        m.velocity.y = 0.0;
+        m.body_velocity.y = 0.0;
+        w.roof = 0;
+        w.roofs += 1;
+    }
     // On the steepest slope he covers more than 0.7 of what he would fall; this is less than 0.3.
     let far = -1.2 * m.velocity.y * dt;
     let near = w.ticks >= 4 && w.last.iter().all(|p| p.distance(at) < far);
@@ -5261,6 +5325,7 @@ fn damage_tick(state: &mut Control, script_kill: bool, recoil_clip: bool, dt: f3
     v.charge_delay = state.charge_delay;
     v.size_large = state.size_large;
     v.level_id_5 = super::level::level_id_5();
+    v.plain = state.rules.plain_bosses && !v.player;
     if !v.player && !v.dead {
         let (c, h, now, l5) = (v.category, v.health, v.now, v.level_id_5);
         v.boss.tick(c, h, now, l5);
@@ -5353,12 +5418,13 @@ fn apply_hits(state: &mut Control, v: &mut tf_core::damage::Victim, hits: Vec<(S
             // and exit (shield.md, tf_core::shield::block_susceptibility); such a hit is a zero-damage
             // hit and the projectile alert 0x465160 flashes the shield at the hit point.
             let blocking = state.phase == "block";
+            let own = if v.plain && tf_core::boss::handles(v.category) { tf_core::shield::ACTOR_SUSCEPTIBILITY } else { state.susceptibility };
             let bytes = if v.vehicle_body {
                 state.vehicle_body_bytes()
             } else if blocking {
-                tf_core::shield::blocking_bytes(state.susceptibility)
+                tf_core::shield::blocking_bytes(own)
             } else {
-                state.susceptibility
+                own
             };
             let susceptibility = tf_core::firing::susceptibility(&bytes, impact.id);
             // Collision merge window 0x4f39f0 (steps 8-10) for thrown 4..6 / run-over 33..35 hits: f == 0 exits

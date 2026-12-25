@@ -14,6 +14,7 @@ use super::attachments::Attachments;
 use super::character::Preview;
 use super::combat::Combat;
 use super::shooting::Shooting;
+use super::sides::{self, Foe, Leader, Will};
 use bevy::ecs::schedule::ScheduleLabel;
 use bevy::prelude::*;
 
@@ -51,6 +52,8 @@ pub struct AiActor {
     pub combos_done: Vec<u8>,
     /// The LAB starting-health override has been applied.
     pub energy_applied: bool,
+    /// A host game's side, orders and choice of opponent for it (sides.rs).
+    pub will: Will,
     /// Taken out by the host ([`remove_at`]): the slot keeps its index and waits for the next [`spawn_at`].
     pub removed: bool,
 }
@@ -236,8 +239,15 @@ pub fn remove_at(world: &mut World, index: usize) -> bool {
         a.brain = None;
         a.combo = None;
         a.held.clear();
+        a.will = Will::default();
         a.pad = ButtonInput::default();
         a.removed = true;
+    }
+    if removed {
+        // Its index can go to another one, which nobody has been set on.
+        for a in ai.actors.iter_mut().filter(|a| a.will.choice == sides::Choice::Host(Foe::Ai(index))) {
+            a.will.choice = sides::Choice::Nearest;
+        }
     }
     *world.resource_mut::<AiActors>() = ai;
     removed
@@ -252,6 +262,7 @@ fn spawn_one(world: &mut World, ai: &mut AiActors, name: String, offset: Vec3) {
     };
     let mut control = Control::default();
     control.ai = true;
+    control.rules = world.resource::<Control>().rules;
     control.actor_index = ai.actors.len() + 1;
     ai.actors.push(AiActor {
         name,
@@ -274,6 +285,7 @@ fn spawn_one(world: &mut World, ai: &mut AiActors, name: String, offset: Vec3) {
         combo: None,
         combos_done: Vec::new(),
         energy_applied: false,
+        will: Will::default(),
         removed: false,
     });
 }
@@ -327,6 +339,20 @@ fn capsule(c: &Control) -> Option<tf_core::solver::DynamicShape> {
     c.mover.filter(|_| c.enabled && c.phase != "vehicle" && !c.creature.held).map(|m| tf_core::solver::DynamicShape::character(&m))
 }
 
+/// An actor as the shots of the others meet it.
+fn shot_body(a: &AiActor) -> Option<(u32, Vec3, f32)> {
+    let c = &a.control;
+    let m = c.mover.filter(|_| !a.removed && c.enabled && !c.creature.held)?;
+    let (at, r) = if c.phase != "vehicle" {
+        (m.position, m.profile.radius + m.profile.half_segment)
+    } else if let Some(sim) = &c.car {
+        (super::driving::mirror(Vec3::new(sim.car.root[12], sim.car.root[13], sim.car.root[14])), tf_core::visibility::ground_radius(sim.car.half_extents))
+    } else {
+        (c.position, 5.0)
+    };
+    Some((sides::ACTOR_BASE + a.index as u32, at, r))
+}
+
 /// Rebuild an actor's solver world when its sphere set changed (count, or a sphere moved > 0.25).
 fn rebuild(c: &mut Control, spheres: Vec<(Vec3, f32)>) {
     let changed = spheres.len() != c.world_spheres.len()
@@ -355,7 +381,7 @@ pub fn bodies(world: &mut World) {
         npc.victim.as_ref().filter(|v| !v.dead && v.health > 1.0).map(|_| npc.centre())
     };
     {
-        let mut c: Vec<Vec3> = ai.actors.iter().filter(|a| alive(&a.control)).map(|a| point(&a.control)).collect();
+        let mut c: Vec<Vec3> = ai.actors.iter().filter(|a| alive(&a.control) && sides::hurts_player(&a.will)).map(|a| point(&a.control)).collect();
         c.extend(npc_point);
         c.extend(world.resource::<super::host::Host>().targets.iter().filter(|t| t.lockable).map(|t| t.position));
         world.resource_mut::<Control>().melee_candidates = c;
@@ -368,9 +394,18 @@ pub fn bodies(world: &mut World) {
         let p = world.resource::<Control>();
         p.enabled.then_some(p.position)
     };
-    for a in ai.actors.iter_mut() {
-        a.control.melee_candidates = player_point.into_iter().collect();
-        a.control.player_feet = player_feet;
+    for i in 0..ai.actors.len() {
+        // Its opponent's body: the player's unless a host game has put it on another (sides.rs).
+        let (target, feet) = match ai.actors[i].will.foe {
+            Foe::Player => (player_point, player_feet),
+            Foe::Ai(j) => ai.actors.get(j).map_or((None, None), |b| (alive(&b.control).then(|| point(&b.control)), b.control.enabled.then_some(b.control.position))),
+            Foe::Host(id) => world.resource::<super::host::Host>().targets.iter().find(|t| t.id == id).map_or((None, None), |t| (Some(t.position), Some(t.position - Vec3::Y * t.half_height))),
+            Foe::Nobody => (None, None),
+        };
+        let a = &mut ai.actors[i];
+        a.control.melee_candidates = target.into_iter().collect();
+        a.control.player_feet = feet;
+        a.control.friend = !sides::hurts_player(&a.will);
     }
     // Every free prop body is a candidate of every character solve, asleep and frozen ones included (0x620060;
     // player group 1 and AI group 2 both collide with props, group 3) (COLL-1).
@@ -384,28 +419,40 @@ pub fn bodies(world: &mut World) {
         let solid: Vec<_> = world.resource::<super::host::Host>().targets.iter().filter(|t| t.solid).map(|t| t.shape()).collect();
         let mut player = world.resource_mut::<Control>();
         // Creature pickup targets: the lying AI actors (creature.rs; the player is the only grabber).
-        player.ai_creature_candidates = ai.actors.iter().filter(|a| a.control.lying()).map(|a| (a.index, a.control.body_centre())).collect();
+        player.ai_creature_candidates = ai.actors.iter().filter(|a| a.control.lying() && !a.control.friend).map(|a| (a.index, a.control.body_centre())).collect();
         let mut shapes: Vec<_> = player.npc_dynamic.into_iter().collect();
         // A thrown creature and its thrower form a no-collide pair while the grabber-ignore link lives (0x44d2b0).
         shapes.extend(ai.actors.iter().filter(|a| a.control.creature.ignore.is_none()).filter_map(|a| capsule(&a.control)));
         shapes.extend(prop_shapes.iter().copied().filter(|s| !s.body.is_some_and(|b| ignored_player.contains(&b))));
         shapes.extend(solid);
         player.dynamic_shapes = shapes;
+        player.shot_bodies = ai.actors.iter().filter(|a| !a.control.friend).filter_map(shot_body).collect();
         rebuild(&mut player, vec![target]);
     }
+    let shot: Vec<Vec<(u32, Vec3, f32)>> =
+        (0..ai.actors.len()).map(|i| (0..ai.actors.len()).filter(|j| sides::hostile(&ai.actors, i, *j)).filter_map(|j| shot_body(&ai.actors[j])).collect()).collect();
     let player_body = capsule(&world.resource::<Control>());
     let others: Vec<Option<tf_core::solver::DynamicShape>> = ai.actors.iter().map(|a| capsule(&a.control)).collect();
     // The player's body as the AI's shot target (centre, bounding radius) for its shooting host.
     let player_shape = world.resource::<Control>().mover.filter(|_| world.resource::<Control>().enabled).map(|m| (m.position, m.profile.radius + m.profile.half_segment));
     let player_body_r = crate::brain::Opponent::of(&world.resource::<Control>()).filter(|o| o.alive).map(|o| (o.position, o.radius));
-    for (i, a) in ai.actors.iter_mut().enumerate() {
+    let foes: Vec<Option<(Vec3, f32)>> = ai.actors.iter().map(|a| super::brain::Opponent::of(&a.control).filter(|o| o.alive).map(|o| (o.position, o.radius))).collect();
+    let targets: Vec<_> = world.resource::<super::host::Host>().targets.clone();
+    for ((i, a), shot) in ai.actors.iter_mut().enumerate().zip(shot) {
         // AI worlds: no lab target sphere (it belongs to the player's lab); the player and the others are
         // dynamic candidates.
         // The grabber (the player) is skipped while the victim is held or its no-collide pair lives.
         let paired = a.control.creature.held || a.control.creature.ignore.is_some();
         let mut shapes: Vec<_> = player_body.filter(|_| !paired).into_iter().collect();
-        a.control.npc_shape = player_shape;
-        a.control.player_body = player_body_r;
+        a.control.npc_shape = player_shape.filter(|_| !a.control.friend);
+        a.control.shot_bodies = shot;
+        a.control.player_body = match a.will.foe {
+            Foe::Player => player_body_r,
+            Foe::Ai(j) => foes.get(j).copied().flatten(),
+            Foe::Host(id) => targets.iter().find(|t| t.id == id).map(|t| (t.position - Vec3::Y * t.half_height, t.radius)),
+            Foe::Nobody => None,
+        };
+        shapes.extend(targets.iter().filter(|t| t.solid).map(|t| t.shape()));
         for (j, o) in others.iter().enumerate() {
             if i != j {
                 shapes.extend(*o);
@@ -419,10 +466,9 @@ pub fn bodies(world: &mut World) {
 }
 
 /// One brain tick before the actor's pipeline: memory update, script tick, outputs to pad and stick.
-fn think(world: &mut World, a: &mut AiActor, scripts: Option<&std::sync::Arc<tf_core::scp::Library>>, rng: Option<&mut tf_core::firing::Lcg>, script: Option<&str>) {
+fn think(world: &mut World, a: &mut AiActor, scripts: Option<&std::sync::Arc<tf_core::scp::Library>>, rng: Option<&mut tf_core::firing::Lcg>, script: Option<&str>, leader: Leader, opp: Option<super::brain::Opponent>) {
     let (Some(lib), Some(rng)) = (scripts, rng) else { return };
     let dt = world.resource::<Time>().delta_secs();
-    let opp = super::brain::Opponent::of(&world.resource::<Control>());
     if a.brain.is_none() {
         // The brain script: combat.scp (TF_AI_SCRIPT names another, e.g. AttackVeh / Vehicle).
         let name = script.map(str::to_string).or_else(|| std::env::var("TF_AI_SCRIPT").ok().filter(|v| !v.is_empty())).unwrap_or_else(|| "Combat".into());
@@ -458,6 +504,11 @@ fn think(world: &mut World, a: &mut AiActor, scripts: Option<&std::sync::Arc<tf_
     } else {
         mind.known = false;
     }
+    // One of the host's knows whom it fights without having seen him first.
+    if (a.will.ally || matches!(a.will.choice, sides::Choice::Host(_))) && opp.is_some_and(|o| o.alive) {
+        mind.known = true;
+        mind.unseen = 0.0;
+    }
     mind.los = los;
     mind.los_time = if los && mind.known { mind.los_time + dt } else { 0.0 };
     let own_heavy = a.control.recoil.as_ref().is_some_and(|r| r.group.starts_with("flyback"));
@@ -486,6 +537,12 @@ fn think(world: &mut World, a: &mut AiActor, scripts: Option<&std::sync::Arc<tf_
         // TimeOffPath E+0x1fc: off any link every locomotion tick.
         mind.time_off_path += dt;
     }
+    if let Some(out) = sides::march(&mut a.will, &a.control, leader, opp, dt) {
+        mind.out = out;
+        mind.clear_pulses();
+        apply(a, dt);
+        return;
+    }
     {
         let mut ctx = super::brain::Ctx { mind, me: &a.control, opp };
         runner.tick(lib, &mut ctx, rng, dt);
@@ -508,7 +565,7 @@ fn think(world: &mut World, a: &mut AiActor, scripts: Option<&std::sync::Arc<tf_
             v.boss.aux &= !2;
         }
     }
-    apply(a);
+    apply(a, dt);
 }
 
 /// Level-geometry line of sight between the two eyes (0.75 of the body height above the foot).
@@ -640,7 +697,7 @@ fn block_mut(m: &mut crate::brain::Mind, s: crate::brain::BlockSlot) -> &mut tf_
     }
 }
 
-fn apply(a: &mut AiActor) {
+fn apply(a: &mut AiActor, dt: f32) {
     let Some((_, mind)) = a.brain.as_mut() else { return };
     let out = std::mem::take(&mut mind.out);
     let here = a.control.position;
@@ -708,7 +765,9 @@ fn apply(a: &mut AiActor) {
         }
         (to_native(s), stop)
     } else {
-        tf_core::ai::steer(out.request, here)
+        let (to, stop) = tf_core::ai::steer(out.request, here);
+        // A host's world has no path network: around what stands in between.
+        (if super::lab() || out.request.is_none() { to } else { sides::around(&mut a.will, &a.control, to, dt) }, stop)
     };
     let target = tf_core::ai::move_target(here, steer, stop, a.control.body_radius.max(0.1));
     let stick = tf_core::ai::stick(here, target);
@@ -759,7 +818,7 @@ fn apply(a: &mut AiActor) {
 
 /// Hits taken this tick: memory 0x407980, struck time, and the damage path's forced script state
 /// (TakenHitMelee / TakenHitPhysics / TakenHit by the take-hit flags) with one extra tick (scp 3.6).
-fn took_hits(world: &mut World, a: &mut AiActor, scripts: Option<&std::sync::Arc<tf_core::scp::Library>>, rng: Option<&mut tf_core::firing::Lcg>) {
+fn took_hits(world: &mut World, a: &mut AiActor, scripts: Option<&std::sync::Arc<tf_core::scp::Library>>, rng: Option<&mut tf_core::firing::Lcg>, opp: Option<super::brain::Opponent>) {
     // Only applied hits reach the creature pipeline's forced state (refused / blocked hits do not).
     let hits = a.control.damage_stats.applied;
     if hits == a.last_hits {
@@ -790,10 +849,9 @@ fn took_hits(world: &mut World, a: &mut AiActor, scripts: Option<&std::sync::Arc
     }
     if forced {
         let dt = world.resource::<Time>().delta_secs();
-        let opp = super::brain::Opponent::of(&world.resource::<Control>());
         let mut ctx = super::brain::Ctx { mind, me: &a.control, opp };
         runner.tick(lib, &mut ctx, rng, dt);
-        apply(a);
+        apply(a, dt);
     }
 }
 
@@ -874,11 +932,28 @@ fn pickup_scan(a: &mut AiActor, props: &super::props::Props) {
 /// camera's horizontal forward (REA decompile, fight-live.md), so attackers in view are preferred.
 fn ring(ai: &mut AiActors, player: Vec3, camera_forward: Option<Vec3>) {
     let point = camera_forward.map(|f| f.with_y(0.0).normalize_or_zero()).map_or(player, |f| player + f * 12.0);
+    // A ring for every opponent there is: one, unless a host game has made sides.
+    let mut foes: Vec<Foe> = Vec::new();
+    for a in ai.actors.iter().filter(|a| a.brain.is_some()) {
+        if !foes.contains(&a.will.foe) {
+            foes.push(a.will.foe);
+        }
+    }
+    for foe in foes {
+        let point = match foe {
+            Foe::Ai(j) => ai.actors.get(j).map_or(point, |a| a.control.position),
+            _ => point,
+        };
+        ring_around(ai, foe, point);
+    }
+}
+
+fn ring_around(ai: &mut AiActors, foe: Foe, point: Vec3) {
     let mut wants: Vec<(usize, f32)> = Vec::new();
     let mut count = 0;
     for (i, a) in ai.actors.iter().enumerate() {
         let Some((_, m)) = a.brain.as_ref() else { continue };
-        if !m.known {
+        if !m.known || a.will.foe != foe {
             continue;
         }
         count += 1;
@@ -889,7 +964,7 @@ fn ring(ai: &mut AiActors, player: Vec3, camera_forward: Option<Vec3>) {
     }
     wants.sort_by(|a, b| a.1.total_cmp(&b.1));
     let granted: Vec<usize> = wants.iter().take(ai.max_approachers).map(|(i, _)| *i).collect();
-    for (i, a) in ai.actors.iter_mut().enumerate() {
+    for (i, a) in ai.actors.iter_mut().enumerate().filter(|(_, a)| a.will.foe == foe) {
         if let Some((_, m)) = a.brain.as_mut() {
             m.can_approach = granted.contains(&i);
             m.gang_size = count;
@@ -1055,6 +1130,26 @@ pub fn run(world: &mut World) {
     }
     // The tick's camera transform (the lab camera has no parent: Transform = world).
     let camera_forward = world.query_filtered::<&Transform, With<super::LabCamera>>().iter(world).next().map(|t| t.forward().as_vec3());
+    let leader = Leader::of(world.resource::<Control>());
+    sides::choose(&mut ai.actors, leader, world.resource::<super::host::Host>());
+    // The other actors as opponents, as they were left by the last tick.
+    let seen: Vec<Option<super::brain::Opponent>> = ai.actors.iter().map(|a| super::brain::Opponent::of(&a.control)).collect();
+    let opponent = |world: &World, foe: Foe| match foe {
+        Foe::Player => super::brain::Opponent::of(world.resource::<Control>()),
+        Foe::Ai(j) => seen.get(j).copied().flatten(),
+        Foe::Host(id) => world.resource::<super::host::Host>().targets.iter().find(|t| t.id == id).map(sides::of_target),
+        Foe::Nobody => None,
+    };
+    let sided = ai.actors.iter().any(|a| a.will.ally || matches!(a.will.foe, Foe::Ai(_)));
+    // What the actors do to each other this tick, for the end of it: blows, shots and explosions.
+    let mut blows: Vec<(usize, u8, Vec<(String, Vec3, f32, u16, Vec3)>, Vec<(String, Vec3, f32)>)> = Vec::new();
+    let mut shot: Vec<(usize, u8, String, Vec3)> = Vec::new();
+    let mut knocks: Vec<(usize, tf_core::damage::Knock)> = Vec::new();
+    {
+        let mut c = world.resource_mut::<Control>();
+        let class = c.victim.as_ref().map_or(3, |v| v.size_class);
+        shot.extend(std::mem::take(&mut c.actor_shots).into_iter().map(|(id, impact, source)| (id, class, impact, source)));
+    }
     ring(&mut ai, player, camera_forward);
     service(world, &mut ai);
     let combos = ai.combos.clone();
@@ -1063,7 +1158,8 @@ pub fn run(world: &mut World) {
             continue;
         }
         a.frame += 1;
-        a.control.player_position = Some(player);
+        let foe = a.will.foe;
+        a.control.player_position = if foe == Foe::Player { Some(player) } else { opponent(world, foe).map(|o| o.position) };
         a.control.avoid_proxies = std::iter::once(player_proxy)
             .chain(actor_proxies.iter().enumerate().filter(|(i, _)| *i != list_index).map(|(_, p)| *p))
             .collect();
@@ -1148,7 +1244,7 @@ pub fn run(world: &mut World) {
         // knock sweeps.
         {
             let knocks: Vec<tf_core::damage::Knock> = world.resource::<Control>().knocks_out.clone();
-            for k in knocks {
+            for k in knocks.into_iter().filter(|_| !a.control.friend) {
                 if a.control.enabled && k.reaches(a.control.position, a.index) {
                     a.control.knocks_in.push(k.level());
                 }
@@ -1157,7 +1253,7 @@ pub fn run(world: &mut World) {
         // The player's explosions (team 1) on this actor's car body: H+0xa9 bit 0x2 for its vehicle update (area
         // damage 0x506180 candidates within radius + body radius; the body radius is taken as vehicle+0x5a0 =
         // |half extents| [INFERRED]).
-        if let Some(sim) = a.control.car.as_ref() {
+        if let Some(sim) = a.control.car.as_ref().filter(|_| !a.control.friend) {
             let r = sim.car.root;
             let at = Vec3::new(r[12], r[13], -r[14]);
             let reach = tf_core::visibility::ground_radius(sim.car.half_extents);
@@ -1165,7 +1261,7 @@ pub fn run(world: &mut World) {
                 a.control.car_team1_hit = true;
             }
         }
-        {
+        if !a.control.friend {
             let player_class = world.resource::<Control>().victim.as_ref().map_or(3, |v| v.size_class);
             let combat = world.resource::<Combat>();
             let (attacks, areas) = (combat.npc_attacks.clone(), combat.npc_area.clone());
@@ -1180,7 +1276,8 @@ pub fn run(world: &mut World) {
             c.world_to_ndc(&GlobalTransform::from(*t), a.control.position).is_some_and(|n| n.x.abs() <= 1.0 && n.y.abs() <= 1.0 && (0.0..=1.0).contains(&n.z))
         });
         if ai.brain && a.frame > 6 && a.control.enabled {
-            think(world, a, ai.scripts.as_ref(), ai.rng.as_mut(), ai.script.as_deref());
+            let opp = opponent(world, foe);
+            think(world, a, ai.scripts.as_ref(), ai.rng.as_mut(), ai.script.as_deref(), leader, opp);
         }
         // Probe TF_AI_ENERGY: starting health for every AI actor (when the scenario sets none).
         let energy = ai.energy.or_else(|| std::env::var("TF_AI_ENERGY").ok().and_then(|v| v.parse::<f32>().ok()).filter(|v| *v > 0.0));
@@ -1204,7 +1301,7 @@ pub fn run(world: &mut World) {
         world.resource_mut::<Control>().building_requests.extend(building_requests);
         let par_requests = std::mem::take(&mut a.control.par_requests);
         world.resource_mut::<Control>().par_requests.extend(par_requests);
-        if std::mem::take(&mut a.control.player_invuln_clear) {
+        if std::mem::take(&mut a.control.player_invuln_clear) && foe == Foe::Player {
             if let Some(v) = world.resource_mut::<Control>().victim.as_mut() {
                 v.invulnerable = 0.0;
             }
@@ -1231,12 +1328,25 @@ pub fn run(world: &mut World) {
             a.shots_landed += 1;
         }
         if ai.brain {
-            took_hits(world, a, ai.scripts.as_ref(), ai.rng.as_mut());
+            let opp = opponent(world, foe);
+            took_hits(world, a, ai.scripts.as_ref(), ai.rng.as_mut(), opp);
+        }
+        world.resource_scope(|_, mut host: Mut<super::host::Host>| host.strike_ai(list_index, &a.combat, &mut a.control));
+        let class = a.control.victim.as_ref().map_or(3, |v| v.size_class);
+        shot.extend(std::mem::take(&mut a.control.actor_shots).into_iter().map(|(id, impact, source)| (id, class, impact, source)));
+        if sided {
+            blows.push((list_index, class, a.combat.npc_attacks.clone(), a.combat.npc_area.clone()));
         }
         // This actor's explosions' knock sweeps: itself (next tick) and the player (now).
         for k in std::mem::take(&mut a.control.knocks_out) {
             if k.reaches(a.control.position, a.index) {
                 a.control.knocks_in.push(k.level());
+            }
+            if sided {
+                knocks.push((list_index, k));
+            }
+            if a.control.friend {
+                continue;
             }
             let mut player = world.resource_mut::<Control>();
             if player.enabled && k.reaches(player.position, 0) {
@@ -1244,7 +1354,9 @@ pub fn run(world: &mut World) {
             }
         }
         // This actor's attacks land on the player (taken on the player's next tick).
-        let class = a.control.victim.as_ref().map_or(3, |v| v.size_class);
+        if a.control.friend {
+            continue;
+        }
         let (attacks, areas) = (a.combat.npc_attacks.clone(), a.combat.npc_area.clone());
         let index = a.index;
         let (n, fresh) = deliver(&attacks, &areas, index, class, &mut world.resource_mut::<Control>());
@@ -1256,6 +1368,33 @@ pub fn run(world: &mut World) {
         }
         a.hits_dealt += n;
         a.control.fresh_hits.extend(fresh);
+    }
+    // The sides' attacks on each other, taken on the victims' next tick like the player's.
+    for (id, class, impact, source) in shot {
+        if let Some(a) = id.checked_sub(1).and_then(|i| ai.actors.get_mut(i)).filter(|a| !a.removed) {
+            a.control.incoming.push((impact, source, class));
+            a.hits_taken += 1;
+        }
+    }
+    for (i, class, attacks, areas) in blows {
+        for j in 0..ai.actors.len() {
+            if ai.actors[j].removed || !sides::hostile(&ai.actors, i, j) {
+                continue;
+            }
+            let by = ai.actors[i].index;
+            let (n, fresh) = deliver(&attacks, &areas, by, class, &mut ai.actors[j].control);
+            ai.actors[j].hits_taken += n;
+            ai.actors[i].hits_dealt += n;
+            ai.actors[i].control.fresh_hits.extend(fresh);
+        }
+    }
+    for (i, k) in knocks {
+        for j in 0..ai.actors.len() {
+            let (at, id) = (ai.actors[j].control.position, ai.actors[j].index);
+            if !ai.actors[j].removed && ai.actors[j].control.enabled && sides::hostile(&ai.actors, i, j) && k.reaches(at, id) {
+                ai.actors[j].control.knocks_in.push(k.level());
+            }
+        }
     }
     // Actor proxies for next tick's consumer passes (player = 0).
     {

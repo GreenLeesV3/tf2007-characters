@@ -58,6 +58,12 @@ impl Target {
         let t = ((at - a).dot(b - a) / (b - a).length_squared().max(1e-6)).clamp(0.0, 1.0);
         at.distance(a + (b - a) * t)
     }
+    /// Whether a pole that is `at` a place with `radius` sweeps over the target in a swing from `foot` towards `forward`.
+    fn swept(&self, at: Vec3, radius: f32, foot: Vec3, forward: Vec3) -> bool {
+        let (reach, to) = ((at - foot).with_y(0.0).length() + radius, (self.position - foot).with_y(0.0));
+        let (top, bottom) = (self.position.y + self.half_height, self.position.y - self.half_height);
+        to.length() <= reach + self.radius && forward.dot(to.normalize_or_zero()) > 0.25 && at.y - top <= SWING_DEPTH && bottom <= at.y + radius
+    }
     /// Spheres covering the capsule (the projectile tests know spheres).
     pub(crate) fn spheres(&self) -> impl Iterator<Item = (Vec3, f32)> {
         let (a, b) = self.segment();
@@ -131,7 +137,22 @@ pub struct Rules {
     /// For worlds the original never had: held between steep faces he stands, and a strafe jump on rough ground
     /// neither rolls on the spot nor outlasts its landing. On in a [`crate::session::Session`].
     pub unstick: bool,
+    /// He falls no faster than [`FALL_LIMIT`]. No level of the original is deep enough to need it; from high over a
+    /// foreign world he would pass through the ground between two ticks. On in a [`crate::session::Session`].
+    pub limit_fall: bool,
+    /// A pole he swings hits every target of the host's in front of him as far as it reaches. The original tests it at
+    /// one moment of the swing, where a tall character's passes over or beside someone of human size.
+    pub full_swing: bool,
+    /// Every hit hurts an AI Transformer. In the original Barricade, BumbleBee, Ironhide and Megatron as opponents take
+    /// damage only after an opening, such as a thrown object that hit them; with this they fight as in that opening.
+    pub plain_bosses: bool,
 }
+/// How far below the pole that is, in metres.
+const SWING_DEPTH: f32 = 8.0;
+/// Where he stands and looks while he swings.
+type Swing = Option<(Vec3, Vec3)>;
+/// Metres per second, reached after some 200 m.
+pub const FALL_LIMIT: f32 = 60.0;
 
 /// Whom the host keeps the player's aim and fists on, by its own rules instead of the original's lock-on.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -161,10 +182,57 @@ pub struct Host {
     pub blasts: Vec<Blast>,
     /// Shots the player fired since the host last took them.
     pub shots: Vec<Fired>,
-    histories: BTreeMap<u32, HitHistory>,
+    /// The same of the AI Transformers, each with the index of the one it is from.
+    pub ai_hits: Vec<(usize, Hit)>,
+    pub ai_shots: Vec<(usize, Fired)>,
+    pub ai_blasts: Vec<(usize, Blast)>,
+    /// By attacker (0 = the player) and target.
+    histories: BTreeMap<(usize, u32), HitHistory>,
 }
 
 impl Host {
+    /// One attacker's blows of this tick on the host's targets, with the tests the actors get (`actors::deliver`): one hit
+    /// per attack serial, area blows by the closest point. Answers the hits and the fresh contacts for its hit sounds.
+    pub(crate) fn strike(&mut self, by: usize, combat: &Combat, shots: Vec<(u32, String, f32, Vec3)>, swing: Swing) -> (Vec<Hit>, Vec<(u16, Vec3)>) {
+        let (mut hits, mut fresh) = (Vec::new(), Vec::new());
+        for t in &self.targets {
+            for (impact, at, radius, serial, source) in &combat.npc_attacks {
+                let swept = combat.pole.is_some_and(|p| p.5 == *serial) && swing.is_some_and(|(foot, forward)| t.swept(*at, *radius, foot, forward));
+                if (!swept && t.gap(*at) > radius + t.radius) || !self.histories.entry((by, t.id)).or_default().record_accepted(*serial) {
+                    continue;
+                }
+                fresh.push((*serial, *at));
+                let near = if swept { t.position } else { *at };
+                hits.push(Hit { target: t.id, kind: HitKind::Melee, impact: impact.clone(), damage: combat.impact_damage(impact), point: near, from: *source });
+            }
+            for (impact, at, radius) in &combat.npc_area {
+                let d = (t.gap(*at) - t.radius).max(0.0);
+                if tf_core::combat::area_reach(d, t.half_height.max(t.radius), *radius).is_some() {
+                    hits.push(Hit { target: t.id, kind: HitKind::Area, impact: impact.clone(), damage: combat.impact_damage(impact), point: t.position, from: *at });
+                }
+            }
+        }
+        for (body, impact, damage, from) in shots {
+            let Some(t) = self.body(body) else { continue };
+            hits.push(Hit { target: t.id, kind: HitKind::Shot, impact, damage, point: t.position, from });
+        }
+        (hits, fresh)
+    }
+    /// What an AI Transformer did to the host's things this tick. Nobody has to ask for it: only the latest are kept.
+    pub(crate) fn strike_ai(&mut self, index: usize, combat: &Combat, control: &mut Control) {
+        let shots = std::mem::take(&mut control.host_shots);
+        let (hits, fresh) = self.strike(index + 1, combat, shots, swing(control));
+        control.fresh_hits.extend(fresh);
+        self.ai_hits.extend(hits.into_iter().map(|h| (index, h)));
+        self.ai_shots.extend(control.host_fired.drain(..).map(|s| (index, s)));
+        self.ai_blasts.extend(control.host_blasts.drain(..).map(|b| (index, b)));
+        fn latest<T>(v: &mut Vec<T>) {
+            v.drain(..v.len().saturating_sub(1024));
+        }
+        latest(&mut self.ai_hits);
+        latest(&mut self.ai_shots);
+        latest(&mut self.ai_blasts);
+    }
     pub(crate) fn body(&self, body: u32) -> Option<&Target> {
         body.checked_sub(TARGET_BASE).and_then(|i| self.targets.get(i as usize))
     }
@@ -248,34 +316,22 @@ pub(crate) fn nearest_target(host: &Host, from: Vec3) -> Option<Vec3> {
     host.targets.iter().filter(|t| t.lockable).map(|t| t.position).min_by(|a, b| a.distance_squared(from).total_cmp(&b.distance_squared(from)))
 }
 
-/// FixedUpdate, after the player's attacks and the AI actors: the player's blows on the host's targets, with the
-/// tests the AI actors get (`actors::deliver`): one hit per attack serial, area blows by the closest point.
+fn swing(c: &Control) -> Swing {
+    c.rules.full_swing.then(|| (c.position, Quat::from_rotation_y(c.heading) * Vec3::Z))
+}
+
+/// FixedUpdate, after the player's attacks and the AI actors: the player's blows on the host's targets.
 pub fn deliver(mut host: ResMut<Host>, combat: Res<Combat>, mut control: ResMut<Control>) {
     let host = &mut *host;
     host.shots.append(&mut control.host_fired);
     host.blasts.append(&mut control.host_blasts);
     let live: Vec<u32> = host.targets.iter().map(|t| t.id).collect();
-    host.histories.retain(|id, _| live.contains(id));
-    for t in &host.targets {
-        for (impact, at, radius, serial, source) in &combat.npc_attacks {
-            if t.gap(*at) > radius + t.radius || !host.histories.entry(t.id).or_default().record_accepted(*serial) {
-                continue;
-            }
-            // Heard on the player's next audio update.
-            control.fresh_hits.push((*serial, *at));
-            host.hits.push(Hit { target: t.id, kind: HitKind::Melee, impact: impact.clone(), damage: combat.impact_damage(impact), point: *at, from: *source });
-        }
-        for (impact, at, radius) in &combat.npc_area {
-            let d = (t.gap(*at) - t.radius).max(0.0);
-            if tf_core::combat::area_reach(d, t.half_height.max(t.radius), *radius).is_some() {
-                host.hits.push(Hit { target: t.id, kind: HitKind::Area, impact: impact.clone(), damage: combat.impact_damage(impact), point: t.position, from: *at });
-            }
-        }
-    }
-    for (body, impact, damage, from) in std::mem::take(&mut control.host_shots) {
-        let Some(t) = body.checked_sub(TARGET_BASE).and_then(|i| host.targets.get(i as usize)) else { continue };
-        host.hits.push(Hit { target: t.id, kind: HitKind::Shot, impact, damage, point: t.position, from });
-    }
+    host.histories.retain(|(_, id), _| live.contains(id));
+    let shots = std::mem::take(&mut control.host_shots);
+    let (hits, fresh) = host.strike(0, &combat, shots, swing(&control));
+    host.hits.extend(hits);
+    // Heard on the player's next audio update.
+    control.fresh_hits.extend(fresh);
 }
 
 /// After the native rig and its shake: the host's own view, for the stick, the aim ray and the effects.
@@ -337,5 +393,12 @@ mod tests {
         assert_eq!((s.first().unwrap().0.y, s.last().unwrap().0.y), (1.0, 9.0));
         assert!(s.windows(2).all(|w| w[1].0.y - w[0].0.y <= 1.0 + 1e-6));
         assert!((t.gap(Vec3::new(3.0, 5.0, 0.0)) - 3.0).abs() < 1e-6);
+        // He stands 8 m before it and swings a pole that reaches 10 m, out to the side at the moment it counts.
+        let foot = t.position - Vec3::new(0.0, t.half_height, 8.0);
+        let swept = |up: f32, reach: f32, forward: Vec3| t.swept(foot + Vec3::new(reach, 2.0 * t.half_height + up, 0.0), 0.5, foot, forward);
+        assert!(swept(5.0, 10.0, Vec3::Z));
+        assert!(!swept(9.0, 10.0, Vec3::Z), "too high");
+        assert!(!swept(5.0, 6.0, Vec3::Z), "too short");
+        assert!(!swept(5.0, 10.0, Vec3::NEG_Z), "behind him");
     }
 }

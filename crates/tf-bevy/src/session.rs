@@ -4,6 +4,7 @@
 //! One session per process at a time (the static world, the light records and the tick rate are process-wide), used
 //! from the thread that opened it.
 use crate::host::{self, Hit, Host, Target, Triangle};
+use crate::sides::{Choice, Foe, Form, Order};
 use crate::native_material::{NativeMaterial, NativeParams};
 use crate::{Game, LabCamera, Library, Options, TransformersPlugin, actor::Control, actors, character::Preview, pad::Pad, props::Props};
 use bevy::asset::{AssetEvent, AssetId};
@@ -121,6 +122,17 @@ pub struct Draw {
     /// Skinned: the matrix of every joint the vertices index. Rigid: one matrix.
     pub skinned: bool,
     pub matrices: Vec<Mat4>,
+    pub owner: Owner,
+}
+
+/// Whose body or weapon a draw is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Owner {
+    /// Nobody's: a prop, a projectile, an effect.
+    #[default]
+    Shared,
+    Player,
+    Ai(usize),
 }
 
 #[derive(Resource, Default)]
@@ -269,7 +281,7 @@ impl Session {
         let mut s = Self { app, selection, meshes: Ids::default(), images: Ids::default(), _claim: claim };
         s.enter(config.position, config.heading)?;
         // A host's world has places the original's levels never had.
-        s.set_rules(host::Rules { unstick: true, ..default() });
+        s.set_rules(host::Rules { unstick: true, limit_fall: true, ..default() });
         Ok(s)
     }
 
@@ -363,9 +375,13 @@ impl Session {
         Ok(())
     }
 
-    /// What he does that the original does not. A new session has only `unstick`.
+    /// What he and the AI Transformers do that the original does not. A new session has `unstick` and `limit_fall`.
     pub fn set_rules(&mut self, rules: host::Rules) {
-        self.app.world_mut().resource_mut::<Control>().rules = rules;
+        let world = self.app.world_mut();
+        world.resource_mut::<Control>().rules = rules;
+        for a in &mut world.resource_mut::<actors::AiActors>().actors {
+            a.control.rules = rules;
+        }
     }
 
     /// What the host's crosshair is on, until the next call (None: the original's own ray), and whether shots end there.
@@ -443,7 +459,89 @@ impl Session {
         let lib = w.resource::<Library>();
         // The vehicle form is another definition; the model tells which one is drawn.
         let model = lib.name(a.preview.selected.unwrap_or(a.selection));
-        Some(describe(&a.control, a.name.clone(), model, None))
+        let foe = match a.will.foe {
+            Foe::Host(id) => Some(id),
+            _ => None,
+        };
+        Some(describe(&a.control, a.name.clone(), model, foe))
+    }
+
+    fn ai(&mut self, index: usize) -> anyhow::Result<Mut<'_, actors::AiActors>> {
+        let ai = self.app.world_mut().resource_mut::<actors::AiActors>();
+        anyhow::ensure!(ai.actors.get(index).is_some_and(|a| !a.removed), "no AI actor {index}");
+        Ok(ai)
+    }
+
+    /// Puts an AI Transformer on the player's side or back on the other. Friends do not hurt each other.
+    pub fn set_ai_side(&mut self, index: usize, ally: bool) -> anyhow::Result<()> {
+        self.ai(index)?.actors[index].will.ally = ally;
+        Ok(())
+    }
+
+    /// Whom an AI Transformer fights: the nearest of the other side, or the one the host names, whatever its side.
+    pub fn set_ai_foe(&mut self, index: usize, choice: Choice) -> anyhow::Result<()> {
+        if let Choice::Host(Foe::Ai(other)) = choice {
+            anyhow::ensure!(other != index, "an AI actor cannot fight itself");
+            self.ai(other)?;
+        }
+        self.ai(index)?.actors[index].will.choice = choice;
+        Ok(())
+    }
+
+    /// Whom it fights now.
+    pub fn ai_foe(&mut self, index: usize) -> anyhow::Result<Foe> {
+        Ok(self.ai(index)?.actors[index].will.foe)
+    }
+
+    /// What an AI Transformer does until the next order.
+    pub fn order_ai(&mut self, index: usize, order: Order) -> anyhow::Result<()> {
+        self.ai(index)?.actors[index].will.order = order;
+        Ok(())
+    }
+
+    /// The form it takes as soon as it can.
+    pub fn set_ai_form(&mut self, index: usize, form: Form) -> anyhow::Result<()> {
+        self.ai(index)?.actors[index].will.form = form;
+        Ok(())
+    }
+
+    /// [`Session::damage_player`] for an AI Transformer.
+    pub fn damage_ai(&mut self, index: usize, impact: &str, from: Vec3) -> anyhow::Result<()> {
+        let impact = impact.to_ascii_uppercase();
+        anyhow::ensure!(self.app.world().resource::<crate::combat::Combat>().knows_impact(&impact), "unknown impact {impact}");
+        self.ai(index)?.actors[index].control.incoming.push((impact, from, 3));
+        Ok(())
+    }
+
+    /// Gives it health back, up to the full. The dead stay dead.
+    pub fn heal_ai(&mut self, index: usize, amount: f32) -> anyhow::Result<()> {
+        if let Some(v) = self.ai(index)?.actors[index].control.victim.as_mut().filter(|v| !v.dead) {
+            v.health = (v.health + amount.max(0.0)).min(v.max_health);
+        }
+        Ok(())
+    }
+
+    pub fn teleport_ai(&mut self, index: usize, position: Vec3, heading: f32) -> anyhow::Result<()> {
+        self.ai(index)?.actors[index].control.place(position, heading);
+        Ok(())
+    }
+
+    /// [`Control::carry_vehicle`] for an AI Transformer. False: it is not in its vehicle form.
+    pub fn carry_ai(&mut self, index: usize, position: Vec3, rotation: Quat, velocity: Vec3) -> anyhow::Result<bool> {
+        Ok(self.ai(index)?.actors[index].control.carry_vehicle(position, rotation, velocity))
+    }
+
+    /// What the AI Transformers did to the host's targets since the last call, with the index of the one it was.
+    pub fn take_ai_hits(&mut self) -> Vec<(usize, Hit)> {
+        std::mem::take(&mut self.app.world_mut().resource_mut::<Host>().ai_hits)
+    }
+
+    pub fn take_ai_shots(&mut self) -> Vec<(usize, host::Fired)> {
+        std::mem::take(&mut self.app.world_mut().resource_mut::<Host>().ai_shots)
+    }
+
+    pub fn take_ai_blasts(&mut self) -> Vec<(usize, host::Blast)> {
+        std::mem::take(&mut self.app.world_mut().resource_mut::<Host>().ai_blasts)
     }
 
     /// A throwable object of the original: `block`, `pole`, `small` or a physobjtypes.ini name.
@@ -500,6 +598,19 @@ impl Session {
     /// Everything visible this frame.
     pub fn draws(&mut self) -> Vec<Draw> {
         let world = self.app.world_mut();
+        let mut owners: HashMap<Entity, Owner> = HashMap::new();
+        owners.extend(world.resource::<Preview>().root.map(|e| (e, Owner::Player)));
+        owners.extend(world.resource::<Control>().shield_drawn.root.map(|e| (e, Owner::Player)));
+        for (i, a) in world.resource::<actors::AiActors>().actors.iter().enumerate() {
+            owners.extend(a.preview.root.into_iter().chain(a.control.shield_drawn.root).map(|e| (e, Owner::Ai(i))));
+        }
+        let owner = |world: &World, mut e: Entity| loop {
+            match (owners.get(&e), world.get::<ChildOf>(e)) {
+                (Some(o), _) => return *o,
+                (None, Some(up)) => e = up.parent(),
+                (None, None) => return Owner::Shared,
+            }
+        };
         let mut query = world.query::<(
             Entity,
             &Mesh3d,
@@ -558,6 +669,7 @@ impl Session {
                 material,
                 skinned: skin.is_some(),
                 matrices,
+                owner: owner(world, entity),
             });
         }
         out

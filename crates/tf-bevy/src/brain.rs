@@ -1234,6 +1234,10 @@ impl Ctx<'_> {
     /// (mind.phase = the boss filter's window open flag, set by actors.rs before the script runs); with no current
     /// target only the ArmouredCar categories 28 / 29 return 1.
     fn boss_gate(&self) -> bool {
+        // A host's rule: always in the opening, where they fight without their guarding specials.
+        if self.me.victim.as_ref().is_some_and(|v| v.plain) {
+            return false;
+        }
         let opponent = self.mind.known && self.opp.is_some_and(|o| o.alive);
         match self.mind.category {
             3 | 4 | 11 | 30 | 31 => opponent && self.mind.phase & 1 == 0,

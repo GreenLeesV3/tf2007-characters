@@ -25,6 +25,7 @@ Humans are left out on purpose.
 | Shooting | weapons of both forms, aiming, lock-on, projectiles, explosions, ammunition |
 | Objects | picking up, swinging and throwing poles, blocks, cars and other robots |
 | Opponents | the original's AI scripts for robots and drones |
+| Allies | in the library: AI Transformers on the player's side that fight, follow, wait or go where they are told. Not in the original |
 | Looks | the original's shading, particles, trails, damage, camera |
 | Sound | the characters' own sounds |
 | Frame rate | the rules run at 30 steps a second, drawing at any rate; handling does not change with fps |
@@ -42,8 +43,8 @@ the library does not.
 * A car takes a slightly different time to coast to a stop, and the camera starts at a slightly
   different distance.
 * Swinging a pole can turn the robot by a visible step at the end.
-* In the library, AI opponents find no way around the host's buildings, and loose objects are drawn as
-  plain boxes.
+* In the library, AI Transformers feel their way around one obstacle at a time and know no map; loose
+  objects are drawn as plain boxes.
 * Tested on one Windows 11 computer with one build of the game.
 
 ## How it was checked

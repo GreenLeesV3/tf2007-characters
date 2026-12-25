@@ -40,6 +40,7 @@ pub mod prompts;
 pub mod props;
 pub mod ribbons;
 pub mod session;
+pub mod sides;
 pub mod shield;
 pub mod shooting;
 pub mod tick;

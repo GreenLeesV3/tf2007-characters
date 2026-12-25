@@ -243,6 +243,8 @@ pub struct Victim {
     /// Boss filters / phases (boss-filters.md) and the host facts they read: game time, charging
     /// (status `A+0x634 & 0x100`), the SpecialCharge delay flag, SIZE large, level id 5.
     pub boss: crate::boss::Boss,
+    /// Not the original's: no boss filter, he is hurt like anyone (a host game's rule, `plain_bosses`).
+    pub plain: bool,
     pub now: f32,
     pub charging: bool,
     pub charge_delay: bool,
@@ -289,6 +291,7 @@ impl Victim {
             open_filters: 0,
             pickedup_thrown: false,
             boss: crate::boss::Boss::default(),
+            plain: false,
             now: 0.0,
             charging: false,
             charge_delay: false,
@@ -474,7 +477,7 @@ pub fn hit_with(v: &mut Victim, impact: &Impact, susceptibility: f32, attacker_c
         v.impact = impact.id;
         v.level = v.level.max(recoil);
         v.zero_damage_notify = true;
-        if v.boss.zero_damage(v.category, v.player).is_some() {
+        if !v.plain && v.boss.zero_damage(v.category, v.player).is_some() {
             v.impact = 0;
             v.level = 0;
         }
@@ -632,7 +635,9 @@ pub fn physics_push(v: &mut Victim, level: u8, dt: f32) {
 pub fn category_filter(v: &mut Victim, impact: u8, mut damage: f32, raw: f32) -> f32 {
     let ai = !v.player;
     let thrown = (4..=6).contains(&impact);
-    if crate::boss::handles(v.category) {
+    if v.plain && crate::boss::handles(v.category) {
+        // The host's rule: only the shared tail.
+    } else if crate::boss::handles(v.category) {
         // Boss filters (boss-filters.md 1-8).
         let f = crate::boss::Facts { player: v.player, now: v.now, health: v.health, raw, charge_delay: v.charge_delay, charging: v.charging, size_large: v.size_large, level_id_5: v.level_id_5 };
         let category = v.category;

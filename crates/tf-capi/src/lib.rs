@@ -8,12 +8,13 @@ use bevy::prelude::{Mat4, Quat, Transform, Vec2, Vec3, Vec4};
 use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use tf_bevy::host::{HitKind, Target, Triangle};
-use tf_bevy::session::{Blend, Body, Config, Draw, Session};
+use tf_bevy::session::{Blend, Body, Config, Draw, Owner, Session};
+use tf_bevy::sides::{Choice, Foe, Form, Order};
 use tf_bevy::{Game, Library};
 
 pub const TF_MAGIC: u32 = 0x3143_4654; // "TFC1"
 pub const TF_MAJOR: u32 = 1;
-pub const TF_MINOR: u32 = 1;
+pub const TF_MINOR: u32 = 3;
 
 pub const TF_OK: i32 = 0;
 /// A null pointer, a wrong block size, a bad number or an unknown name.
@@ -158,7 +159,8 @@ pub struct TfDraw {
     pub cull: u32,
     /// Base, layer 1, specular, normal, environment cube; 0 = none.
     pub textures: [u32; 5],
-    pub reserved: u32,
+    /// 0 nobody's (a prop, a projectile, an effect), 1 the player's, 2 + index an AI Transformer's.
+    pub owner: u32,
     /// The 18 vectors of the original shader (docs/CONTRACT.md).
     pub params: [[f32; 4]; 18],
 }
@@ -529,18 +531,24 @@ pub extern "C" fn tf_teleport(x: f32, y: f32, z: f32, heading: f32) -> i32 {
     })
 }
 
+/// A place, turn and speed of the host's.
+unsafe fn place(position: *const f32, rotation: *const f32, velocity: *const f32) -> Result<(Vec3, Quat, Vec3), Fail> {
+    let (p, r, v) = unsafe { (list(position, 3)?, list(rotation, 4)?, list(velocity, 3)?) };
+    finite(p)?;
+    finite(r)?;
+    finite(v)?;
+    let r = Quat::from_slice(r);
+    if r.length_squared() < 1e-6 { return Err(Fail(TF_BAD_ARGUMENT, "the rotation is zero".into())) }
+    Ok((Vec3::from_slice(p), r.normalize(), Vec3::from_slice(v)))
+}
+
 /// The ground car at a place, turn and speed of the host's (position: the ground under it).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tf_carry_vehicle(position: *const f32, rotation: *const f32, velocity: *const f32) -> i32 {
     with(|s| {
-        let (p, r, v) = unsafe { (list(position, 3)?, list(rotation, 4)?, list(velocity, 3)?) };
-        finite(p)?;
-        finite(r)?;
-        finite(v)?;
-        let r = Quat::from_slice(r);
-        if r.length_squared() < 1e-6 { return fail(TF_BAD_ARGUMENT, "the rotation is zero") }
-        let done = s.app().world_mut().resource_mut::<tf_bevy::actor::Control>().carry_vehicle(Vec3::from_slice(p), r.normalize(), Vec3::from_slice(v));
-        if done { Ok(TF_OK) } else { fail(TF_BAD_ARGUMENT, "he is not in a ground vehicle's form") }
+        let (p, r, v) = unsafe { place(position, rotation, velocity) }?;
+        let done = s.app().world_mut().resource_mut::<tf_bevy::actor::Control>().carry_vehicle(p, r, v);
+        if done { Ok(TF_OK) } else { fail(TF_BAD_ARGUMENT, "he is not in his vehicle form") }
     })
 }
 
@@ -580,15 +588,25 @@ unsafe fn maybe(point: *const f32) -> Result<Option<Vec3>, Fail> {
 
 const TF_RULE_TRANSFORM_IN_AIR: u32 = 1;
 const TF_RULE_UNSTICK: u32 = 2;
+const TF_RULE_LIMIT_FALL: u32 = 4;
+const TF_RULE_FULL_SWING: u32 = 8;
+const TF_RULE_PLAIN_BOSSES: u32 = 16;
 
-/// What he does that the original does not: the sum of the `TF_RULE_` bits. A new session has `TF_RULE_UNSTICK`.
+/// What he does that the original does not: the sum of the `TF_RULE_` bits. A new session has `TF_RULE_UNSTICK` and
+/// `TF_RULE_LIMIT_FALL`.
 #[unsafe(no_mangle)]
 pub extern "C" fn tf_set_rules(rules: u32) -> i32 {
     with(|s| {
-        if rules & !(TF_RULE_TRANSFORM_IN_AIR | TF_RULE_UNSTICK) != 0 {
+        if rules & !(TF_RULE_TRANSFORM_IN_AIR | TF_RULE_UNSTICK | TF_RULE_LIMIT_FALL | TF_RULE_FULL_SWING | TF_RULE_PLAIN_BOSSES) != 0 {
             return fail(TF_BAD_ARGUMENT, "an unknown rule");
         }
-        s.set_rules(tf_bevy::host::Rules { transform_in_air: rules & TF_RULE_TRANSFORM_IN_AIR != 0, unstick: rules & TF_RULE_UNSTICK != 0 });
+        s.set_rules(tf_bevy::host::Rules {
+            transform_in_air: rules & TF_RULE_TRANSFORM_IN_AIR != 0,
+            unstick: rules & TF_RULE_UNSTICK != 0,
+            limit_fall: rules & TF_RULE_LIMIT_FALL != 0,
+            full_swing: rules & TF_RULE_FULL_SWING != 0,
+            plain_bosses: rules & TF_RULE_PLAIN_BOSSES != 0,
+        });
         Ok(TF_OK)
     })
 }
@@ -625,7 +643,7 @@ pub struct TfBlast {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tf_take_blasts(out: *mut TfBlast, cap: u32) -> i32 {
     with(|s| {
-        let blocks: Vec<TfBlast> = s.take_blasts().iter().take(cap as usize).map(|b| TfBlast { slot: u32::from(b.slot), at: b.at.to_array(), radius: b.radius }).collect();
+        let blocks: Vec<TfBlast> = s.take_blasts().iter().take(cap as usize).map(blast).collect();
         unsafe { put_all(out, cap, &blocks) }
     })
 }
@@ -739,6 +757,27 @@ pub struct TfShot {
     pub weapon: [u8; 48],
 }
 
+fn shot(h: &tf_bevy::host::Fired) -> TfShot {
+    TfShot { slot: u32::from(h.slot), muzzle: h.muzzle.to_array(), direction: h.direction.to_array(), weapon: name(&h.weapon) }
+}
+fn blast(b: &tf_bevy::host::Blast) -> TfBlast {
+    TfBlast { slot: u32::from(b.slot), at: b.at.to_array(), radius: b.radius }
+}
+fn hit(h: &tf_bevy::host::Hit) -> TfHit {
+    TfHit {
+        target: h.target,
+        kind: match h.kind {
+            HitKind::Melee => 0,
+            HitKind::Area => 1,
+            HitKind::Shot => 2,
+        },
+        damage: h.damage,
+        point: h.point.to_array(),
+        from: h.from.to_array(),
+        impact: name(&h.impact),
+    }
+}
+
 /// The player's own shots since the last call. More than `cap`: the oldest ones, the rest is dropped.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tf_take_shots(out: *mut TfShot, cap: u32) -> i32 {
@@ -747,7 +786,7 @@ pub unsafe extern "C" fn tf_take_shots(out: *mut TfShot, cap: u32) -> i32 {
             .take_shots()
             .iter()
             .take(cap as usize)
-            .map(|h| TfShot { slot: u32::from(h.slot), muzzle: h.muzzle.to_array(), direction: h.direction.to_array(), weapon: name(&h.weapon) })
+            .map(shot)
             .collect();
         unsafe { put_all(out, cap, &blocks) }
     })
@@ -769,7 +808,143 @@ pub extern "C" fn tf_remove_ai(index: u32) -> i32 {
     with(|s| if s.remove_ai(index as usize) { Ok(TF_OK) } else { fail(TF_NOT_FOUND, format!("no AI actor {index}")) })
 }
 
-/// The state block of an AI Transformer.
+/// An answer of the session's about one AI Transformer.
+fn told<T>(r: anyhow::Result<T>) -> Result<T, Fail> {
+    r.map_err(|e| Fail(TF_NOT_FOUND, e.to_string()))
+}
+
+/// On the player's side (1) or on the other (0, as in the original).
+#[unsafe(no_mangle)]
+pub extern "C" fn tf_ai_side(index: u32, ally: u32) -> i32 {
+    with(|s| told(s.set_ai_side(index as usize, ally != 0)).map(|()| TF_OK))
+}
+
+/// Whom it fights: `TF_FOE_`, and for an AI Transformer or a host target its index or id.
+#[unsafe(no_mangle)]
+pub extern "C" fn tf_ai_set_foe(index: u32, foe: u32, id: u32) -> i32 {
+    with(|s| {
+        let choice = match foe {
+            0 => Choice::Nearest,
+            1 => Choice::Host(Foe::Nobody),
+            2 => Choice::Host(Foe::Player),
+            3 => Choice::Host(Foe::Ai(id as usize)),
+            4 => Choice::Host(Foe::Host(id)),
+            _ => return fail(TF_BAD_ARGUMENT, format!("no foe {foe}")),
+        };
+        told(s.set_ai_foe(index as usize, choice)).map(|()| TF_OK)
+    })
+}
+
+/// Whom it fights now: answers `TF_FOE_` (never `TF_FOE_NEAREST`), and the index or id in `id` if that is not null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tf_ai_foe(index: u32, id: *mut u32) -> i32 {
+    with(|s| {
+        let (foe, which) = match told(s.ai_foe(index as usize))? {
+            Foe::Nobody => (1, 0),
+            Foe::Player => (2, 0),
+            Foe::Ai(i) => (3, i as u32),
+            Foe::Host(id) => (4, id),
+        };
+        if !id.is_null() { unsafe { put(id, which) }? }
+        Ok(foe)
+    })
+}
+
+/// What it does until the next order: `TF_ORDER_`. `to` only for `TF_ORDER_GO`; `near`: how close it comes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tf_ai_order(index: u32, order: u32, to: *const f32, near: f32) -> i32 {
+    with(|s| {
+        finite(&[near])?;
+        let near = near.max(0.0);
+        let order = match (order, unsafe { maybe(to) }?) {
+            (0, _) => Order::Fight,
+            (1, _) => Order::Wait,
+            (2, Some(to)) => Order::Go { to, near },
+            (2, None) => return fail(TF_BAD_ARGUMENT, "go where"),
+            (3, _) => Order::Follow { near },
+            (n, _) => return fail(TF_BAD_ARGUMENT, format!("no order {n}")),
+        };
+        told(s.order_ai(index as usize, order)).map(|()| TF_OK)
+    })
+}
+
+/// The form it takes as soon as it can: 0 as it likes, 1 robot, 2 vehicle.
+#[unsafe(no_mangle)]
+pub extern "C" fn tf_ai_form(index: u32, form: u32) -> i32 {
+    with(|s| {
+        let form = match form {
+            0 => Form::Free,
+            1 => Form::Robot,
+            2 => Form::Vehicle,
+            _ => return fail(TF_BAD_ARGUMENT, format!("no form {form}")),
+        };
+        told(s.set_ai_form(index as usize, form)).map(|()| TF_OK)
+    })
+}
+
+/// `tf_damage_player` for an AI Transformer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tf_ai_damage(index: u32, impact: *const u8, x: f32, y: f32, z: f32) -> i32 {
+    with(|s| {
+        finite(&[x, y, z])?;
+        let Some(n) = (unsafe { text(impact) })? else { return fail(TF_BAD_ARGUMENT, "no impact name") };
+        told(s.damage_ai(index as usize, &n, Vec3::new(x, y, z))).map(|()| TF_OK)
+    })
+}
+
+/// `tf_heal` for an AI Transformer.
+#[unsafe(no_mangle)]
+pub extern "C" fn tf_ai_heal(index: u32, amount: f32) -> i32 {
+    with(|s| {
+        finite(&[amount])?;
+        told(s.heal_ai(index as usize, amount)).map(|()| TF_OK)
+    })
+}
+
+/// `tf_teleport` for an AI Transformer.
+#[unsafe(no_mangle)]
+pub extern "C" fn tf_ai_teleport(index: u32, x: f32, y: f32, z: f32, heading: f32) -> i32 {
+    with(|s| {
+        finite(&[x, y, z, heading])?;
+        told(s.teleport_ai(index as usize, Vec3::new(x, y, z), heading)).map(|()| TF_OK)
+    })
+}
+
+/// `tf_carry_vehicle` for an AI Transformer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tf_ai_carry_vehicle(index: u32, position: *const f32, rotation: *const f32, velocity: *const f32) -> i32 {
+    with(|s| {
+        let (p, r, v) = unsafe { place(position, rotation, velocity) }?;
+        if told(s.carry_ai(index as usize, p, r, v))? { Ok(TF_OK) } else { fail(TF_BAD_ARGUMENT, "it is not in its vehicle form") }
+    })
+}
+
+/// Copies the oldest of `all` that fit and the index each is from; the rest is dropped.
+unsafe fn from_ai<T, B: Copy>(all: Vec<(usize, T)>, block: impl Fn(&T) -> B, by: *mut u32, out: *mut B, cap: u32) -> Answer {
+    let (who, blocks): (Vec<u32>, Vec<B>) = all.iter().take(cap as usize).map(|(i, t)| (*i as u32, block(t))).unzip();
+    unsafe { put_all(by, cap, &who) }?;
+    unsafe { put_all(out, cap, &blocks) }
+}
+
+/// What the AI Transformers did to the host's targets since the last call; `by`: the index of the one it was.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tf_take_ai_hits(by: *mut u32, out: *mut TfHit, cap: u32) -> i32 {
+    with(|s| unsafe { from_ai(s.take_ai_hits(), hit, by, out, cap) })
+}
+
+/// Their shots.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tf_take_ai_shots(by: *mut u32, out: *mut TfShot, cap: u32) -> i32 {
+    with(|s| unsafe { from_ai(s.take_ai_shots(), shot, by, out, cap) })
+}
+
+/// Where those went off.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tf_take_ai_blasts(by: *mut u32, out: *mut TfBlast, cap: u32) -> i32 {
+    with(|s| unsafe { from_ai(s.take_ai_blasts(), blast, by, out, cap) })
+}
+
+/// The state block of an AI Transformer; `locked`: the host target it fights.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tf_ai_state(index: u32, out: *mut TfState) -> i32 {
     with(|s| {
@@ -857,21 +1032,7 @@ pub unsafe extern "C" fn tf_take_hits(out: *mut TfHit, cap: u32) -> i32 {
         let Some(s) = slot.session.as_mut() else { return fail(TF_NOT_OPEN, "no session is open on this thread") };
         slot.hits.append(&mut s.take_hits());
         let n = slot.hits.len().min(cap as usize);
-        let blocks: Vec<TfHit> = slot.hits[..n]
-            .iter()
-            .map(|h| TfHit {
-                target: h.target,
-                kind: match h.kind {
-                    HitKind::Melee => 0,
-                    HitKind::Area => 1,
-                    HitKind::Shot => 2,
-                },
-                damage: h.damage,
-                point: h.point.to_array(),
-                from: h.from.to_array(),
-                impact: name(&h.impact),
-            })
-            .collect();
+        let blocks: Vec<TfHit> = slot.hits[..n].iter().map(hit).collect();
         let n = unsafe { put_all(out, cap, &blocks) }?;
         slot.hits.drain(..n as usize);
         Ok(n)
@@ -921,7 +1082,11 @@ pub unsafe extern "C" fn tf_draws(out: *mut TfDraw, cap: u32, matrices: *mut [f3
                 cutoff,
                 cull: d.material.cull.into(),
                 textures: d.material.textures,
-                reserved: 0,
+                owner: match d.owner {
+                    Owner::Shared => 0,
+                    Owner::Player => 1,
+                    Owner::Ai(i) => 2 + i as u32,
+                },
                 params: [
                     v(p.flags), v(p.flags2), v(p.layer0_diffuse), v(p.layer1_diffuse), v(p.opacities), v(p.specular_params), v(p.envmap_params), v(p.surface),
                     v(p.specular_color), v(p.ambient), v(p.glow), v(p.scene_ambient), v(l[0]), v(l[1]), v(l[2]), v(c[0]), v(c[1]), v(c[2]),

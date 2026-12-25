@@ -161,7 +161,7 @@ pub fn update(
             proxies.push(Proxy { position: npc.centre(), kind: 6, team: 2, entity: 2, id: 2, owner_robot: Some((npc.centre(), h)) });
         }
         for (i, a) in ai.actors.iter().enumerate() {
-            if a.control.enabled && a.control.phase != "picked_up" && a.control.victim.as_ref().is_none_or(|v| !v.dead) {
+            if a.control.enabled && !a.control.friend && a.control.phase != "picked_up" && a.control.victim.as_ref().is_none_or(|v| !v.dead) {
                 let centre = a.control.mover.map_or(a.control.position, |m| m.position);
                 proxies.push(Proxy { position: centre, kind: 6, team: 2, entity: 10 + i as u32, id: 10 + i as u32, owner_robot: Some((a.control.body_centre(), body_height(&a.control))) });
             }

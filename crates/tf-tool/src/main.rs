@@ -519,14 +519,14 @@ fn main() -> Result<()> {
         }
         "clip-nodes" => {
             // clip-nodes PATH [NODE...]: per original frame (one-based, as native callers pass) the
-            // translation and rotation channels of the given nodes (default 0, the root tracker).
+            // translation, rotation and scale channels of the given nodes (default 0, the root tracker).
             let path = args.get(1).ok_or_else(|| anyhow::anyhow!("clip-nodes requires a clip path"))?;
             let clip = tf_formats::an3::parse(&source.read(path)?).map_err(anyhow::Error::msg)?;
             let nodes: Vec<usize> = if args.len() > 2 { args[2..].iter().map(|n| n.parse()).collect::<Result<_, _>>()? } else { vec![0] };
             println!("{path}: {} nodes, {} stored / {} original frames, first {}", clip.node_count, clip.frame_count, clip.original_frame_count, clip.first_frame);
             for f in 1..=clip.original_frame_count + usize::from(clip.first_frame) {
                 let rows = clip.sample_source_frame(f as f32).map_err(anyhow::Error::msg)?;
-                let cols: Vec<String> = nodes.iter().filter_map(|&n| rows.get(n)).map(|r| format!("t({:.3},{:.3},{:.3}) r({:.3},{:.3},{:.3})", r[0], r[1], r[2], r[3], r[4], r[5])).collect();
+                let cols: Vec<String> = nodes.iter().filter_map(|&n| rows.get(n)).map(|r| format!("t({:.3},{:.3},{:.3}) r({:.3},{:.3},{:.3}) s({:.3},{:.3},{:.3})", r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8])).collect();
                 println!("{f:3} {}", cols.join("  "));
             }
         }

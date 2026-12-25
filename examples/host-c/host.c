@@ -610,16 +610,24 @@ static void scripted(const char *dir) {
     TfState other;
     check(tf_ai_state(ai, &other) == TF_OK && other.health > 0, "an AI Transformer is there");
     picture(dir, "3-enemy");
+    uint32_t id = 0;
+    check(tf_ai_foe(ai, &id) == TF_FOE_PLAYER, "and fights the player");
+    int ally = must(tf_spawn_ai("Jazz", -8, 0, 4), "ally");
+    check(tf_ai_side(ally, 1) == TF_OK && tf_ai_order(ally, TF_ORDER_FIGHT, NULL, 0) == TF_OK, "takes a side and an order");
+    play(0.5f, 0, 0, 0);
+    check(tf_ai_foe(ally, &id) == TF_FOE_AI && id == (uint32_t)ai, "an ally fights the player's enemy");
+    check(tf_ai_side(99, 1) == TF_NOT_FOUND && tf_ai_set_foe(ally, TF_FOE_AI, (uint32_t)ally) < 0, "refuses nonsense about them");
+    check(tf_remove_ai(ally) == TF_OK, "the ally leaves");
     check(tf_remove_ai(ai) == TF_OK && tf_ai_state(ai, &other) == TF_NOT_FOUND, "and leaves");
     must(tf_teleport(0, 0, -150, 0), "teleport");
     play(1, 0, 0, 0);
     s = change_in_a_jump();
     check(s.body == TF_ROBOT && s.position[1] > 1, "changes form only on the ground, as in the original");
     play(2, 0, 0, 0);
-    check(tf_set_rules(1u << 31) == TF_BAD_ARGUMENT && tf_set_rules(TF_RULE_UNSTICK | TF_RULE_TRANSFORM_IN_AIR) == TF_OK, "takes the host's rules");
+    check(tf_set_rules(1u << 31) == TF_BAD_ARGUMENT && tf_set_rules(TF_RULE_UNSTICK | TF_RULE_LIMIT_FALL | TF_RULE_TRANSFORM_IN_AIR) == TF_OK, "takes the host's rules");
     s = change_in_a_jump();
     check(s.body != TF_ROBOT && s.position[1] > 1, "changes in a jump when the host allows it");
-    must(tf_set_rules(TF_RULE_UNSTICK), "rules");
+    must(tf_set_rules(TF_RULE_UNSTICK | TF_RULE_LIMIT_FALL), "rules");
     play(4, 0, 0, 0);
     play(0.1f, TF_UP, 0, 0);
     s = play(7, 0, 0, 0); /* a jet slides for about four seconds */
